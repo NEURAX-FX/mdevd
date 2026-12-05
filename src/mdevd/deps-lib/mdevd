@@ -1,3 +1,7 @@
 mdevd_netlink_init.o
 mdevd_uevent_read.o
 mdevd_uevent_getvar.o
+mdevd_node.o
+mdevd_seqfile.o
+mdevd_static.o
+mdevd_uevent_sysfs.o

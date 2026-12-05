@@ -7,3 +7,4 @@
 /src/include/mdevd/config.h
 /mdevd
 /mdevd-coldplug
+/mdevd-sync

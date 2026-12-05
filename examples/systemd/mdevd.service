@@ -1,0 +1,18 @@
+[Unit]
+Description=Populate kernel device nodes for udev
+DefaultDependencies=no
+RequiresMountsFor=/dev /sys /run /usr/local/bin/mdevd
+Before=sysinit.target shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=notify-reload
+NotifyAccess=main
+RuntimeDirectory=mdevd
+RuntimeDirectoryMode=0755
+# Leave device policy to udev and do not apply any local mdev.conf rules.
+ExecStart=/usr/local/bin/mdevd -f /dev/null -u -p -q /run/mdevd/seq
+Restart=on-failure
+
+[Install]
+WantedBy=sysinit.target

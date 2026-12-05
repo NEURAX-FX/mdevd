@@ -6,7 +6,7 @@ mdevd - a mdev-compatible hotplug manager daemon
 manager integrated in the Busybox suite of tools. However, mdev
 needs to be registered as a hotplug manager and the kernel forks
 an instance of mdev for every event; by contrast, mdevd is a daemon
-listening to the netlink, and does not fork.
+listening to netlink, so it need not be spawned for every event.
 
  See https://skarnet.org/software/mdevd/ for details.
 
@@ -15,6 +15,35 @@ listening to the netlink, and does not fork.
   ------------
 
  See the INSTALL file.
+
+
+* Device nodes on tmpfs and with systemd-udevd
+  -------------------------------------------
+
+ Normally, devtmpfs creates kernel device nodes and a policy manager such
+as udev sets permissions, makes aliases and runs rules. On a writable
+tmpfs /dev without devtmpfs, mdevd -u can fill in the kernel-named nodes
+while systemd-udevd continues to own device policy. In node-only mode
+mdevd scans visible sysfs devices at startup by default; -p enables that
+scan explicitly and -P disables it. The scan works with read-only sysfs
+and does not replay events. Use the vendor udev trigger for policy replay
+on writable sysfs when using systemd-udevd; do not add mdevd -C as well.
+
+ See examples/systemd/README for the service, early mdevd-sync udev rule,
+boot ordering drop-ins and optional standalone replay unit. The rule
+does not enable fallback creation or replace any udev policy. See
+examples/incus/README for Incus/LXC and read-only sysfs deployment.
+
+ The local HTML references doc/mdevd.html, doc/mdevd-coldplug.html and
+doc/mdevd-sync.html describe the daemon, static declarations, kernel
+replay and the sequence watermark helper.
+
+ After building, run `sudo python3 tools/test-node-manager.py` on Linux
+for the isolated tmpfs/sysfs and hotplug checks. Add `--udev` to also run
+unmodified systemd-udevd and verify rule ordering. The test requires mount
+and network namespaces and permission to create device nodes; `--udev`
+also requires systemd-udevd and udevadm. It does not change the host's
+/dev, /run, or installed rules.
 
 
 * Contact information

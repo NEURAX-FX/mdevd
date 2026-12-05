@@ -3,18 +3,25 @@
 #
 
 src/mdevd/mdevd-coldplug.o src/mdevd/mdevd-coldplug.lo: src/mdevd/mdevd-coldplug.c src/mdevd/mdevd-internal.h
+src/mdevd/mdevd-sync.o src/mdevd/mdevd-sync.lo: src/mdevd/mdevd-sync.c src/mdevd/mdevd-internal.h
 src/mdevd/mdevd.o src/mdevd/mdevd.lo: src/mdevd/mdevd.c src/mdevd/mdevd-internal.h src/include/mdevd/config.h
 src/mdevd/mdevd_netlink_init.o src/mdevd/mdevd_netlink_init.lo: src/mdevd/mdevd_netlink_init.c
+src/mdevd/mdevd_node.o src/mdevd/mdevd_node.lo: src/mdevd/mdevd_node.c src/mdevd/mdevd-internal.h
+src/mdevd/mdevd_seqfile.o src/mdevd/mdevd_seqfile.lo: src/mdevd/mdevd_seqfile.c src/mdevd/mdevd-internal.h
+src/mdevd/mdevd_static.o src/mdevd/mdevd_static.lo: src/mdevd/mdevd_static.c src/mdevd/mdevd-internal.h
 src/mdevd/mdevd_uevent_getvar.o src/mdevd/mdevd_uevent_getvar.lo: src/mdevd/mdevd_uevent_getvar.c src/mdevd/mdevd-internal.h
 src/mdevd/mdevd_uevent_read.o src/mdevd/mdevd_uevent_read.lo: src/mdevd/mdevd_uevent_read.c src/mdevd/mdevd-internal.h
+src/mdevd/mdevd_uevent_sysfs.o src/mdevd/mdevd_uevent_sysfs.lo: src/mdevd/mdevd_uevent_sysfs.c src/mdevd/mdevd-internal.h
 
 ifeq ($(strip $(STATIC_LIBS_ARE_PIC)),)
-libmdevd.a.xyzzy: src/mdevd/mdevd_netlink_init.o src/mdevd/mdevd_uevent_read.o src/mdevd/mdevd_uevent_getvar.o
+libmdevd.a.xyzzy: src/mdevd/mdevd_netlink_init.o src/mdevd/mdevd_uevent_read.o src/mdevd/mdevd_uevent_getvar.o src/mdevd/mdevd_node.o src/mdevd/mdevd_seqfile.o src/mdevd/mdevd_static.o src/mdevd/mdevd_uevent_sysfs.o
 else
-libmdevd.a.xyzzy:src/mdevd/mdevd_netlink_init.lo src/mdevd/mdevd_uevent_read.lo src/mdevd/mdevd_uevent_getvar.lo
+libmdevd.a.xyzzy:src/mdevd/mdevd_netlink_init.lo src/mdevd/mdevd_uevent_read.lo src/mdevd/mdevd_uevent_getvar.lo src/mdevd/mdevd_node.lo src/mdevd/mdevd_seqfile.lo src/mdevd/mdevd_static.lo src/mdevd/mdevd_uevent_sysfs.lo
 endif
 mdevd: EXTRA_LIBS := ${MAYBEPTHREAD_LIB}
 mdevd: src/mdevd/mdevd.o libmdevd.a.xyzzy ${LIBNSSS} -lskarnet
 mdevd-coldplug: EXTRA_LIBS :=
 mdevd-coldplug: src/mdevd/mdevd-coldplug.o libmdevd.a.xyzzy -lskarnet
+mdevd-sync: EXTRA_LIBS :=
+mdevd-sync: src/mdevd/mdevd-sync.o libmdevd.a.xyzzy -lskarnet
 INTERNAL_LIBS := libmdevd.a.xyzzy

@@ -1,0 +1,2 @@
+# Run before the usual distribution policy rules; import status, not policy.
+ACTION=="add|change", ENV{DEVNAME}=="?*", ENV{MAJOR}=="?*", ENV{MINOR}=="?*", ENV{SEQNUM}=="?*", IMPORT{program}="/usr/local/bin/mdevd-sync"

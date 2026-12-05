@@ -13,6 +13,7 @@
 #include <unistd.h>
 #include <errno.h>
 #include <string.h>
+#include <stdlib.h>
 #include <limits.h>
 #include <signal.h>
 #include <pwd.h>
@@ -39,16 +40,20 @@
 #include <skalibs/socket.h>
 #include <skalibs/skamisc.h>
 #include <skalibs/unix-transactional.h>
+#include <skalibs/direntry.h>
+#include <skalibs/uint64.h>
+
+#include <sys/un.h>
+#include <stddef.h>  /* offsetof */
+#include <time.h>  /* clock_gettime */
 
 #include <mdevd/config.h>
 #include "mdevd-internal.h"
 
-#define USAGE "mdevd [ -v verbosity ] [ -D notif ] [ -I intake ] [ -o outputfd ] [ -O nlgroups ] [ -b kbufsz ] [ -f conffile ] [ -n | -N ] [ -s slashsys ] [ -d slashdev ] [ -F fwbase ] [ -C ]"
+#define USAGE "mdevd [ -v verbosity ] [ -D notif ] [ -I intake ] [ -o outputfd ] [ -O nlgroups ] [ -b kbufsz ] [ -f conffile ] [ -n | -N ] [ -s slashsys ] [ -d slashdev ] [ -F fwbase ] [ -C ] [ -u ] [ -T staticconf ] [ -m | -M devnamefile ] [ -p | -P ] [ -q seqfile ]"
 #define dieusage() strerr_dieusage(100, USAGE)
 
 #define CONFBUFSIZE 8192
-#define UEVENT_MAX_VARS 63
-#define UEVENT_MAX_SIZE 8192
 
 #define ACTION_NONE 0x0
 #define ACTION_ADD 0x1
@@ -59,8 +64,15 @@ static int dryrun = 0 ;
 static int cont = 1 ;
 static unsigned int verbosity = 1 ;
 static char const *slashsys = "/sys" ;
+static size_t slashsyslen = 4 ;
 static char const *fwbase = "/lib/firmware" ;
 static unsigned int root_maj, root_min ;
+
+static int nodeonly = 0 ;  /* -u: only manage device nodes, leave the rest to udevd */
+static int nocmd = 0 ;  /* never spawn commands (set while populating) */
+static int eperm_warned = 0 ;
+static char const *seqfile = 0 ;  /* -q: SEQNUM barrier file for mdevd-sync */
+static uint64_t lastseq = 0 ;
 
 struct envmatch_s
 {
@@ -133,12 +145,15 @@ struct udata_s
   unsigned int action ;
   int mmaj ;
   int mmin ;
+  mode_t kmode ;  /* devtmpfs semantics: DEVMODE, DEVUID, DEVGID */
+  uid_t kuid ;
+  gid_t kgid ;
   pid_t pid ;
   unsigned short i ;
   char sysdevpath[PATH_MAX] ;
   char buf[UEVENT_MAX_SIZE] ;
 } ;
-#define UDATA_ZERO { .devname = 0, .devtype = 0, .action = 0, .mmaj = -1, .mmin = -1, .pid = 0, .i = 0, .buf = "" }
+#define UDATA_ZERO { .devname = 0, .devtype = 0, .action = 0, .mmaj = -1, .mmin = -1, .kmode = 0600, .kuid = 0, .kgid = 0, .pid = 0, .i = 0, .buf = "" }
 
 
  /* Utility functions */
@@ -580,6 +595,66 @@ static inline void spawn_command (char const *command, struct uevent_s const *ev
   }
 }
 
+static void warn_node (char const *what, char const *node)
+{
+  if (errno == EEXIST) { if (verbosity >= 2) strerr_warnwusys(what, node) ; }
+  else if (errno == EPERM)
+  {
+    if (!eperm_warned)
+    {
+      strerr_warnwusys(what, node, " (unprivileged container without mknod interception?)") ;
+      if (verbosity < 2) strerr_warnw("further EPERM errors will only be reported with -v2 or more") ;
+      eperm_warned = 1 ;
+    }
+    else if (verbosity >= 2) strerr_warnwusys(what, node) ;
+  }
+  else if (verbosity) strerr_warnwusys(what, node) ;
+}
+
+ /*
+   Node-only mode creates the kernel name with its default permissions
+   and never changes an existing entry. Udev owns permissions, aliases
+   and commands. A matching "!" rule suppresses node handling.
+ */
+
+static int run_nodeonly (scriptelem const *elem, udata *ud)
+{
+  if (elem->movetype == MOVEINFO_NOCREATE) return 1 ;
+  if (elem->flagcont) return 0 ;
+  if (ud->mmaj >= 0)
+  {
+    dev_t dev = makedev(ud->mmaj, ud->mmin) ;
+    unsigned int flags = dryrun ? MDEVD_NODE_DRYRUN : 0 ;
+    if (ud->action != ACTION_REMOVE)
+    {
+      int r = mdevd_node_create(ud->devname, ud->devtype, dev, ud->kmode, ud->kuid, ud->kgid, flags) ;
+      if (r < 0) warn_node("create device node ", ud->devname) ;
+      else if (r && !dryrun && verbosity >= 3) strerr_warni("created device node ", ud->devname) ;
+    }
+    else
+    {
+      int r = mdevd_node_remove(ud->devname, ud->devtype, dev, flags) ;
+      if (r < 0) { if (verbosity) strerr_warnwusys("remove device node ", ud->devname) ; }
+      else if (r)
+      {
+        if (!dryrun) mdevd_rmparents(ud->devname) ;
+        if (verbosity >= 3) strerr_warni("removed device node ", ud->devname) ;
+      }
+    }
+  }
+  return 1 ;
+}
+
+ /* A device node with another device number is not ours to remove */
+
+static int is_foreign_node (char const *node, udata const *ud)
+{
+  struct stat st ;
+  if (lstat(node, &st) < 0) return 0 ;
+  if (!S_ISCHR(st.st_mode) && !S_ISBLK(st.st_mode)) return 0 ;
+  return (st.st_mode & S_IFMT) != ud->devtype || st.st_rdev != makedev(ud->mmaj, ud->mmin) ;
+}
+
 static inline int run_scriptelem (struct uevent_s const *event, scriptelem const *elem, char const *storage, struct envmatch_s const *envmatch, udata *ud)
 {
   size_t devnamelen = strlen(ud->devname) ;
@@ -608,6 +683,8 @@ static inline int run_scriptelem (struct uevent_s const *event, scriptelem const
         break ;
       return 0 ;
   }
+
+  if (nodeonly) return run_nodeonly(elem, ud) ;
 
   switch (elem->movetype)
   {
@@ -694,7 +771,7 @@ static inline int run_scriptelem (struct uevent_s const *event, scriptelem const
     }
   }
 
-  if (elem->cmdtype == ACTION_ANY || ud->action == elem->cmdtype)
+  if (!nocmd && (elem->cmdtype == ACTION_ANY || ud->action == elem->cmdtype))
   {
     if (dryrun)
     {
@@ -723,7 +800,7 @@ static inline int run_scriptelem (struct uevent_s const *event, scriptelem const
     else spawn_command(storage + elem->command, event, elem->flagexecline, ud, nodelen ? nodebuf : 0) ;
   }
 
-  if (elem->movetype != MOVEINFO_NOCREATE && ud->action == ACTION_REMOVE && ud->mmaj >= 0)
+  if (elem->movetype != MOVEINFO_NOCREATE && ud->action == ACTION_REMOVE && ud->mmaj >= 0 && !is_foreign_node(node, ud))
   {
     if (elem->movetype == MOVEINFO_MOVEANDLINK)
     {
@@ -752,64 +829,72 @@ static inline int act_on_event (struct uevent_s const *event, unsigned int actio
   char const *x = mdevd_uevent_getvar(event, "MAJOR") ;
   ud->devtype = S_IFCHR ;
   ud->action = action ;
-  if (action == ACTION_ADD)
+  ud->kmode = 0600 ;
+  ud->kuid = 0 ;
+  ud->kgid = 0 ;
+  /* The kernel sends MAJOR/MINOR on remove too: we need them to delete the right node */
+  if (x && uint0_scan(x, &mmaj))
   {
-    if (x && uint0_scan(x, &mmaj))
+    x = mdevd_uevent_getvar(event, "MINOR") ;
+    if (x && uint0_scan(x, &mmin)) hasmajmin = 1 ;
+  }
+  if (!hasmajmin && (action == ACTION_ADD || (nodeonly && action != ACTION_REMOVE)))
+  {
+    memcpy(ud->sysdevpath + sysdevpathlen, "/dev", 5) ;
+    hasmajmin = openreadnclose(ud->sysdevpath, ud->buf, (UINT_FMT << 1) + 1) ;
+    ud->sysdevpath[sysdevpathlen] = 0 ;
+    if (hasmajmin > 0)
     {
-      x = mdevd_uevent_getvar(event, "MINOR") ;
-      if (x && uint0_scan(x, &mmin)) hasmajmin = 1 ;
-    }
-    if (!hasmajmin)
-    {
-      memcpy(ud->sysdevpath + sysdevpathlen, "/dev", 5) ;
-      hasmajmin = openreadnclose(ud->sysdevpath, ud->buf, UINT_FMT << 1) ;
-      ud->sysdevpath[sysdevpathlen] = 0 ;
-      if (hasmajmin > 0)
-      {
-        size_t i = uint_scan(ud->buf, &mmaj) ;
-        if (i > 0 && ud->buf[i] == ':')
-        {
-          size_t j = uint_scan(ud->buf + i + 1, &mmin) ;
-          if (j > 0 && ud->buf[i+1+j] == '\n') ;
-          else hasmajmin = 0 ;
-        }
-        else hasmajmin = 0 ;
-      }
+      size_t i, j = 0 ;
+      ud->buf[hasmajmin] = 0 ;
+      i = uint_scan(ud->buf, &mmaj) ;
+      if (i && ud->buf[i] == ':') j = uint_scan(ud->buf + i + 1, &mmin) ;
+      hasmajmin = j && ud->buf[i + j + 1] == '\n' ;
     }
   }
   ud->mmaj = hasmajmin > 0 ? mmaj : -1 ;
   ud->mmin = hasmajmin > 0 ? mmin : -1 ;
+  x = mdevd_uevent_getvar(event, "DEVMODE") ;
+  if (x)
+  {
+    unsigned int m ;
+    if (uint0_oscan(x, &m) && m <= 07777) ud->kmode = m ;
+  }
+  x = mdevd_uevent_getvar(event, "DEVUID") ;
+  if (x && !uid0_scan(x, &ud->kuid)) ud->kuid = 0 ;
+  x = mdevd_uevent_getvar(event, "DEVGID") ;
+  if (x && !gid0_scan(x, &ud->kgid)) ud->kgid = 0 ;
 
   ud->devname = mdevd_uevent_getvar(event, "DEVNAME") ;
   if (!ud->devname)
   {
+    char *p = ud->buf ;
     ssize_t r ;
     memcpy(ud->sysdevpath + sysdevpathlen, "/uevent", 8) ;
-    r = openreadnclose(ud->sysdevpath, ud->buf, UEVENT_MAX_SIZE-1) ;
+    r = openreadnclose(ud->sysdevpath, p, UEVENT_MAX_SIZE - 1) ;
     ud->sysdevpath[sysdevpathlen] = 0 ;
     if (r > 0)
     {
-      ud->buf[r] = 0 ;
-      ud->devname = strstr(ud->buf, "\nDEVNAME=") ;
-      if (ud->devname)
+      p[r] = 0 ;
+      if (!strncmp(p, "DEVNAME=", 8)) p += 8 ;
+      else { p = strstr(p, "\nDEVNAME=") ; if (p) p += 9 ; }
+      if (p)
       {
-        ud->devname += 9 ;
-        *(char *)strchr(ud->devname, '\n') = 0 ;
+        char *nl = strchr(p, '\n') ;
+        if (nl) *nl = 0 ;
+        ud->devname = p ;
       }
     }
+    if (!ud->devname && nodeonly) return 1 ;
     if (!ud->devname) ud->devname = basename(ud->sysdevpath) ;
   }
-  if (strlen(ud->devname) >= PATH_MAX - 1)
+  if (!mdevd_name_ok(ud->devname) || strlen(ud->devname) >= PATH_MAX - 5)
   {
-    if (verbosity) strerr_warnwu2x("device name too long: ", ud->devname) ;
+    if (verbosity) strerr_warnw2x("invalid device name: ", ud->devname) ;
     return 1 ;
   }
-  if (strstr(ud->sysdevpath, "/block/")) ud->devtype = S_IFBLK ;
-  else
-  {
-    x = mdevd_uevent_getvar(event, "SUBSYSTEM") ;
-    if (x && str_start(x, "block")) ud->devtype = S_IFBLK ;
-  }
+  x = mdevd_uevent_getvar(event, "SUBSYSTEM") ;
+  if (x ? !strcmp(x, "block") : !!strstr(ud->sysdevpath + slashsyslen, "/block/")) ud->devtype = S_IFBLK ;
   ud->i = 0 ;
   return run_script(event, script, scriptlen, storage, envmatch, ud) ;
 }
@@ -824,17 +909,109 @@ static inline int on_event (struct uevent_s const *event, scriptelem const *scri
   else if (!strcmp(x, "remove")) action = ACTION_REMOVE ;
   else action = ACTION_ANY ;
   x = mdevd_uevent_getvar(event, "DEVPATH") ;
-  if (!x) return 1 ;
+  if (!x || x[0] != '/' || !mdevd_name_ok(x + 1)) return 1 ;
   {
     size_t devpathlen = strlen(x) ;
-    size_t slashsyslen = strlen(slashsys) ;
+    if (slashsyslen + devpathlen > sizeof(ud->sysdevpath) - sizeof("/uevent")) return 1 ;
     memcpy(ud->sysdevpath, slashsys, slashsyslen) ;
     memcpy(ud->sysdevpath + slashsyslen, x, devpathlen + 1) ;
   }
   x = mdevd_uevent_getvar(event, "FIRMWARE") ;
+  if (nodeonly) return x ? 1 : act_on_event(event, action, script, scriptlen, storage, envmatch, ud) ;
   if (action == ACTION_ADD || !x) done = act_on_event(event, action, script, scriptlen, storage, envmatch, ud) ;
-  if (action == ACTION_ADD && x) load_firmware(x, ud->sysdevpath) ;
+  if (action == ACTION_ADD && x && !nocmd) load_firmware(x, ud->sysdevpath) ;
   return done ;
+}
+
+static void populate_sysfs (scriptelem const *script, unsigned short scriptlen, char const *storage, struct envmatch_s const *envmatch, struct uevent_s *event, udata *ud)
+{
+  static char const *const kinds[] = { "char", "block" } ;
+  char path[PATH_MAX] ;
+  size_t i = 0 ;
+  memcpy(path, slashsys, slashsyslen) ;
+  memcpy(path + slashsyslen, "/dev/", 5) ;
+  nocmd = 1 ;
+  for (; i < sizeof(kinds) / sizeof(kinds[0]) ; i++)
+  {
+    DIR *dir ;
+    strcpy(path + slashsyslen + 5, kinds[i]) ;
+    dir = opendir(path) ;
+    if (!dir)
+    {
+      if (verbosity && (errno != ENOENT || verbosity >= 2)) strerr_warnwu2sys("open ", path) ;
+      continue ;
+    }
+    for (;;)
+    {
+      direntry *d ;
+      errno = 0 ;
+      d = readdir(dir) ;
+      if (!d)
+      {
+        if (errno && verbosity) strerr_warnwu2sys("read directory ", path) ;
+        break ;
+      }
+      if (d->d_name[0] == '.') continue ;
+      if (mdevd_uevent_sysfs(event, slashsys, kinds[i], d->d_name)) on_event(event, script, scriptlen, storage, envmatch, ud) ;
+      else if (verbosity >= 2 && errno != ENOENT) strerr_warnwusys("read ", path, "/", d->d_name) ;
+    }
+    dir_close(dir) ;
+  }
+  nocmd = 0 ;
+}
+
+static void notify_systemd (char const *message)
+{
+  struct sockaddr_un addr = { .sun_family = AF_UNIX } ;
+  char const *s = getenv("NOTIFY_SOCKET") ;
+  size_t n ;
+  int fd ;
+  if (!s) return ;
+  n = strlen(s) ;
+  if (n < 2 || n >= sizeof(addr.sun_path) || (s[0] != '/' && s[0] != '@'))
+  {
+    if (verbosity) strerr_warnw1x("invalid NOTIFY_SOCKET") ;
+    return ;
+  }
+  memcpy(addr.sun_path, s, n + 1) ;
+  if (s[0] == '@') addr.sun_path[0] = 0 ;
+  fd = socket_internal(AF_UNIX, SOCK_DGRAM, 0, O_NONBLOCK | O_CLOEXEC) ;
+  if (fd >= 0)
+  {
+    int r = sendto(fd, message, strlen(message), 0, (struct sockaddr *)&addr, offsetof(struct sockaddr_un, sun_path) + n + (s[0] == '/')) ;
+    int e = errno ;
+    fd_close(fd) ;
+    errno = e ;
+    if (r >= 0) return ;
+  }
+  if (verbosity) strerr_warnwu1sys("notify systemd") ;
+}
+
+static void notify_reload (void)
+{
+  struct timespec now ;
+  char message[sizeof("RELOADING=1\nMONOTONIC_USEC=") + UINT64_FMT] = "RELOADING=1\nMONOTONIC_USEC=" ;
+  size_t n = sizeof("RELOADING=1\nMONOTONIC_USEC=") - 1 ;
+  if (!getenv("NOTIFY_SOCKET")) return ;
+  if (clock_gettime(CLOCK_MONOTONIC, &now) < 0) strerr_diefu1sys(111, "read monotonic clock") ;
+  n += uint64_fmt(message + n, (uint64_t)now.tv_sec * 1000000 + now.tv_nsec / 1000) ;
+  message[n] = 0 ;
+  notify_systemd(message) ;
+}
+
+static void record_event (struct uevent_s const *event)
+{
+  char const *s = mdevd_uevent_getvar(event, "SEQNUM") ;
+  uint64_t seq ;
+  if (!s || !uint640_scan(s, &seq) || seq <= lastseq) return ;
+  if (mdevd_seqfile_write(seqfile, seq, getpid())) lastseq = seq ;
+  else if (verbosity) strerr_warnwusys("write sequence file ", seqfile) ;
+}
+
+static void check_abspath (char const *s)
+{
+  if (s[0] != '/') strerr_dief2x(100, s, " is not an absolute path") ;
+  if (strlen(s) >= PATH_MAX) strerr_dief2x(100, s, " is too long") ;
 }
 
 
@@ -851,19 +1028,18 @@ static inline int handle_signals (struct uevent_s *event, scriptelem const *scri
       case -1 : strerr_diefu1sys(111, "selfpipe_read") ;
       case 0 : return e ;
       case SIGTERM : cont = 0 ; break ;
-      case SIGHUP : cont = 1 ; break ;
+      case SIGHUP : if (cont) cont = 1 ; break ;
       case SIGCHLD :
         if (!ud->pid) wait_reap() ;
         else
         {
           int wstat ;
           int r = wait_pid_nohang(ud->pid, &wstat) ;
-          if (r < 0)
-            if (errno != ECHILD) strerr_diefu1sys(111, "wait_pid_nohang") ;
-            else break ;
-          else if (!r) break ;
+          if (r < 0 && errno != ECHILD) strerr_diefu1sys(111, "wait_pid_nohang") ;
+          if (!r) break ;
           ud->pid = 0 ;
           e = run_script(event, script, scriptlen, storage, envmatch, ud) ;
+          if (e) wait_reap() ;
         }
         break ;
       default :
@@ -902,6 +1078,8 @@ static inline void rebc_event (int fd, struct uevent_s const *event)
 int main (int argc, char const *const *argv)
 {
   char const *configfile = "/etc/mdev.conf" ;
+  char const *staticconf = 0, *devnamefile = 0 ;
+  int modules = 0, populate = -1, starting = 1 ;
   iopause_fd x[2] = { { .events = IOPAUSE_READ }, { .events = IOPAUSE_READ } } ;
   unsigned int notif = 0 ;
   unsigned int kbufsz = 1048576 ;
@@ -915,7 +1093,7 @@ int main (int argc, char const *const *argv)
     subgetopt l = SUBGETOPT_ZERO ;
     for (;;)
     {
-      int opt = subgetopt_r(argc, argv, "nNv:D:I:o:O:b:f:s:d:F:C", &l) ;
+      int opt = subgetopt_r(argc, argv, "nNv:D:I:o:O:b:f:s:d:F:CuT:mM:pPq:", &l) ;
       if (opt == -1) break ;
       switch (opt)
       {
@@ -932,23 +1110,43 @@ int main (int argc, char const *const *argv)
         case 'd' : slashdev = l.arg ; break ;
         case 'F' : fwbase = l.arg ; break ;
         case 'C' : docoldplug = 1 ; break ;
+        case 'u' : nodeonly = 1 ; break ;
+        case 'T' : staticconf = l.arg ; break ;
+        case 'm' : modules = 1 ; devnamefile = 0 ; break ;
+        case 'M' : modules = 1 ; devnamefile = l.arg ; break ;
+        case 'p' : populate = 1 ; break ;
+        case 'P' : populate = 0 ; break ;
+        case 'q' : seqfile = l.arg ; break ;
         default : dieusage() ;
       }
     }
-    argc -= l.ind ; argv += l.ind ;
+    if (argc != l.ind) dieusage() ;
   }
 
-  if (configfile[0] != '/') strerr_dief2x(100, configfile, " is not an absolute path") ;
-  if (slashsys[0] != '/') strerr_dief2x(100, slashsys, " is not an absolute path") ;
-  if (slashdev[0] != '/') strerr_dief2x(100, slashdev, " is not an absolute path") ;
-  if (fwbase[0] != '/') strerr_dief2x(100, fwbase, " is not an absolute path") ;
-  if (chdir(slashdev) < 0) strerr_diefu2sys(111, "chdir to ", slashdev) ;
-  if (strlen(slashsys) >= PATH_MAX - 1) strerr_dief1x(100, "paths too long") ;
+  check_abspath(configfile) ;
+  check_abspath(slashsys) ;
+  check_abspath(slashdev) ;
+  check_abspath(fwbase) ;
+  if (staticconf) check_abspath(staticconf) ;
+  if (devnamefile) check_abspath(devnamefile) ;
+  if (seqfile)
+  {
+    size_t n = strlen(seqfile) ;
+    check_abspath(seqfile) ;
+    if (seqfile[n - 1] == '/' || n >= PATH_MAX - sizeof(".XXXXXX")) dieusage() ;
+  }
+  slashsyslen = strlen(slashsys) ;
+  while (slashsyslen && slashsys[slashsyslen - 1] == '/') slashsyslen-- ;
+  if (slashsyslen >= PATH_MAX - sizeof("/dev/block")) strerr_dief1x(100, "sysfs path too long") ;
+  if (populate < 0) populate = nodeonly ;
   if (!fd_sanitize()) strerr_diefu1sys(111, "sanitize standard fds") ;
+  if (dryrun == 2) goto read_config ;
+  if (chdir(slashdev) < 0) strerr_diefu2sys(111, "chdir to ", slashdev) ;
   if (notif)
   {
     if (notif < 3) strerr_dief1x(100, "notification fd must be 3 or more") ;
     if (fcntl(notif, F_GETFD) < 0) strerr_dief1sys(100, "invalid notification fd") ;
+    if (coe(notif) < 0) strerr_diefu1sys(111, "set notification fd close-on-exec") ;
   }
   {
     unsigned int loop = rebc & (intake | 1) ;
@@ -968,6 +1166,7 @@ int main (int argc, char const *const *argv)
     if (ndelay_on(outputfd) < 0) strerr_diefu1sys(111, "set output fd non-blocking") ;
     if (coe(outputfd) < 0) strerr_diefu1sys(111, "set output fd close-on-exec") ;
   }
+  if (!nodeonly)
   {
     struct stat st ;
     if (stat("/", &st) < 0) strerr_diefu1sys(111, "stat /") ;
@@ -999,6 +1198,9 @@ int main (int argc, char const *const *argv)
 
   tain_now_set_stopwatch_g() ;
   umask(0) ;
+  if (seqfile && !dryrun && !mdevd_seqfile_write(seqfile, 0, getpid())) strerr_diefusys(111, "initialize sequence file ", seqfile) ;
+
+ read_config:
 
   while (cont)
   {
@@ -1006,6 +1208,9 @@ int main (int argc, char const *const *argv)
     unsigned short scriptlen = 0 ;
     unsigned short envmatchlen = 0 ;
     char storage[CONFBUFSIZE] ;
+    unsigned int flags = dryrun == 2 ? MDEVD_NODE_CHECKONLY : dryrun ? MDEVD_NODE_DRYRUN : 0 ;
+    unsigned int errs = 0 ;
+    if (!starting) notify_reload() ;
     len = openreadnclose(configfile, storage, CONFBUFSIZE - 1) ;
     if (len < 0)
     {
@@ -1024,15 +1229,33 @@ int main (int argc, char const *const *argv)
       memset(script, 0, scriptlen * sizeof(scriptelem)) ;
       script[scriptlen++] = scriptelem_catchall ;
       script_secondpass(storage, script, envmatch) ;
-      if (dryrun == 2) break ;
-      cont = 2 ;
-      if (docoldplug)
+      if (staticconf) errs += mdevd_static_load(staticconf, flags, verbosity) ;
+      if (modules)
       {
-        char const *cargv[2] = { MDEVD_BINPREFIX "mdevd-coldplug", 0 } ;
+        char path[PATH_MAX] ;
+        char const *file = devnamefile ? devnamefile : mdevd_devname_default(path, sizeof(path)) ;
+        if (file) errs += mdevd_devname_load(file, flags, verbosity, !devnamefile) ;
+        else if (errno != ENOENT)
+        {
+          if (verbosity) strerr_warnwu1sys("find modules.devname") ;
+          errs++ ;
+        }
+      }
+      if (dryrun == 2)
+      {
+        script_free(script, scriptlen, envmatch, envmatchlen) ;
+        return errs ? 2 : 0 ;
+      }
+      cont = 2 ;
+      if (starting && populate) populate_sysfs(script, scriptlen, storage, envmatch, &event, &ud) ;
+      if (starting && docoldplug && !dryrun)
+      {
+        char fmt[UINT_FMT] ;
+        char const *cargv[] = { MDEVD_BINPREFIX "mdevd-coldplug", "-s", slashsys, "-v", fmt, 0 } ;
         char const *cenv = 0 ;
+        fmt[uint_fmt(fmt, verbosity)] = 0 ;
         if (!cspawn(cargv[0], cargv, &cenv, CSPAWN_FLAGS_SELFPIPE_FINISH, 0, 0))
           strerr_warnwu2sys("spawn ", cargv[0]) ;
-        docoldplug = 0 ;
       }
       if (notif)
       {
@@ -1040,6 +1263,8 @@ int main (int argc, char const *const *argv)
         fd_close(notif) ;
         notif = 0 ;
       }
+      notify_systemd("READY=1") ;
+      starting = 0 ;
 
       while (ud.pid || cont == 2)
       {
@@ -1050,6 +1275,7 @@ int main (int argc, char const *const *argv)
           goto dorebc ;
         continue ;
        dorebc:
+        if (seqfile && !dryrun) record_event(&event) ;
         if (outputfd && !output_event(outputfd, &event)) outputfd = 0 ;
         if (rebc) rebc_event(rebc, &event) ;
       }
@@ -1057,5 +1283,7 @@ int main (int argc, char const *const *argv)
       script_free(script, scriptlen, envmatch, envmatchlen) ;
     }
   }
+  notify_systemd("STOPPING=1") ;
+  if (seqfile && !dryrun && unlink(seqfile) < 0 && errno != ENOENT && verbosity) strerr_warnwusys("remove sequence file ", seqfile) ;
   return 0 ;
 }

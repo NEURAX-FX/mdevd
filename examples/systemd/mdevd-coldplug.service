@@ -1,0 +1,18 @@
+# Optional standalone mdevd replay; do not use alongside the vendor udev trigger.
+[Unit]
+Description=Replay kernel device events for mdevd
+DefaultDependencies=no
+Requires=mdevd.service
+After=mdevd.service
+RequiresMountsFor=/sys /usr/local/bin/mdevd-coldplug
+Before=sysinit.target shutdown.target
+Conflicts=shutdown.target
+ConditionPathIsReadWrite=/sys
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/mdevd-coldplug
+RemainAfterExit=yes
+
+[Install]
+WantedBy=sysinit.target

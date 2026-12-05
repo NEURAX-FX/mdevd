@@ -34,11 +34,11 @@ for all these devices.
 
 <ul>
  <li> mdevd-coldplug scans <tt>/sys</tt> for devices. </li>
- <li> For every suitable device it finds, it tells the kernel
-to generate an event. If a device manager such as
-as <a href="mdevd.html">mdevd</a> is listening to the netlink
-at this point, it will pick up the series of events. </li>
- <li> mdevd-coldplug exits when it has finished scanning. </li>
+ <li> It writes <tt>add</tt> to suitable device <tt>uevent</tt> files, so
+the kernel generates events for listeners such as <a href="mdevd.html">mdevd</a>
+and <tt>systemd-udevd</tt>. Start the listeners first. </li>
+ <li> Without <tt>-O</tt>, it exits when it has finished scanning, not
+when the listeners have finished handling the events. </li>
 </ul>
 
 <h2> Options </h2>
@@ -48,7 +48,8 @@ at this point, it will pick up the series of events. </li>
 Default verbosity is 1. 0 will only print fatal error messages, 3 or more
 is seriously verbose debugging. </li>
  <li> <tt>-s</tt>&nbsp;<em>slashsys</em>&nbsp;: assume the sysfs
-pseudo-filesystem is mounted on <em>slashsys</em>. Default is <tt>/sys</tt>. </li>
+pseudo-filesystem is mounted on <em>slashsys</em>. The path must be absolute.
+Default is <tt>/sys</tt>. </li>
  <li> <tt>-O</tt>&nbsp;<em>nlgroup</em>&nbsp;: synchronous coldplug.
 <tt>mdevd-coldplug</tt> will not exit until the last uevent it triggers
 has been handled by <a href="mdevd.html">mdevd</a>. <em>nlgroup</em>
@@ -67,6 +68,7 @@ This option is only meaningful when paired with the <tt>-O</tt> option. </li>
 
 <ul>
  <li> 0: success </li>
+ <li> 100: invalid usage </li>
  <li> 111: system call failed </li>
 </ul>
 
@@ -76,6 +78,23 @@ This option is only meaningful when paired with the <tt>-O</tt> option. </li>
  <li> mdevd-coldplug is a short-lived program, just like
 <tt>mdev -s</tt> or <tt>udevadm trigger</tt>. </li>
 </ul>
+
+<p>
+ This is a kernel replay and requires writable sysfs. With read-only
+sysfs (common in containers), run <a href="mdevd.html">mdevd</a> with
+<tt>-p</tt> instead to populate nodes visible in sysfs at startup. That
+scan neither replays kernel events nor executes udev's device policy.
+</p>
+
+<p>
+ With systemd-udevd, normally use its vendor <tt>systemd-udev-trigger.service</tt>
+for replay, not an additional replay with <tt>mdevd-coldplug</tt> or
+<tt>mdevd -C</tt>. The drop-ins in <tt>examples/systemd/</tt> order the
+vendor trigger after mdevd is ready without replacing the trigger command.
+The separate <tt>examples/systemd/mdevd-coldplug.service</tt> is for a
+standalone mdevd installation. Neither service implies udev has finished
+processing the replay.
+</p>
 
 </body>
 </html>

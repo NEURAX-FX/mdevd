@@ -28,7 +28,11 @@ static inline ssize_t fd_recvmsg (int fd, struct msghdr *hdr)
 
 static inline size_t netlink_read (int fd, char *s, uint32_t options, unsigned int verbosity)
 {
-  struct sockaddr_nl nl;
+  struct sockaddr_nl nl ;
+  union {
+    struct cmsghdr align ;
+    char buf[CMSG_SPACE(sizeof(struct ucred))] ;
+  } ctrl ;
   struct iovec v = { .iov_base = s, .iov_len = UEVENT_MAX_SIZE } ;
   struct msghdr msg =
   {
@@ -36,13 +40,16 @@ static inline size_t netlink_read (int fd, char *s, uint32_t options, unsigned i
     .msg_namelen = sizeof(struct sockaddr_nl),
     .msg_iov = &v,
     .msg_iovlen = 1,
-    .msg_control = 0,
-    .msg_controllen = 0,
+    .msg_control = ctrl.buf,
+    .msg_controllen = sizeof(ctrl.buf),
     .msg_flags = 0
   } ;
   ssize_t r ;
   for (;;)
   {
+    msg.msg_namelen = sizeof(struct sockaddr_nl) ;
+    msg.msg_controllen = sizeof(ctrl.buf) ;
+    msg.msg_flags = 0 ;
     r = sanitize_read(fd_recvmsg(fd, &msg)) ;
     if (r > 0) break ;
     if (!r) return 0 ;
@@ -50,16 +57,45 @@ static inline size_t netlink_read (int fd, char *s, uint32_t options, unsigned i
     strerr_warnw1x("missed events! you should increase the -b kbufsz value") ;
   }
   if (msg.msg_flags & MSG_TRUNC)
-    strerr_diefu1x(111, "buffer too small for netlink message") ;
+  {
+    if (verbosity) strerr_warnw1x("discarded an oversized netlink message") ;
+    return 0 ;
+  }
+  if (msg.msg_namelen != sizeof nl || nl.nl_family != AF_NETLINK) return 0 ;
+ /*
+    With option 1, accept kernel-originated uevents (nl_pid == 0),
+    and accept multicast uevents from root/CAP_NET_ADMIN userspace
+    senders (chained mdevd -O, or Incus/LXC container device hotplug).
+    Reject unicast spoofing (nl_groups == 0) and non-root senders.
+ */
   if (options & 1 && nl.nl_pid)
   {
-    if (verbosity >= 3)
+    int allow = 0 ;
+    if (nl.nl_groups && !(msg.msg_flags & MSG_CTRUNC))
     {
-      char fmt[PID_FMT] ;
-      fmt[pid_fmt(fmt, nl.nl_pid)] = 0 ;
-      strerr_warnw2x("received netlink message from userspace process ", fmt) ;
+      struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg) ;
+      for (; cmsg ; cmsg = CMSG_NXTHDR(&msg, cmsg))
+      {
+        if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_CREDENTIALS
+         && cmsg->cmsg_len >= CMSG_LEN(sizeof(struct ucred)))
+        {
+          struct ucred cred ;
+          memcpy(&cred, CMSG_DATA(cmsg), sizeof(cred)) ;
+          if (cred.uid == 0) allow = 1 ;
+          break ;
+        }
+      }
     }
-    return 0 ;
+    if (!allow)
+    {
+      if (verbosity >= 3)
+      {
+        char fmt[PID_FMT] ;
+        fmt[pid_fmt(fmt, nl.nl_pid)] = 0 ;
+        strerr_warnw2x("received netlink message from userspace process ", fmt) ;
+      }
+      return 0 ;
+    }
   }
   if (s[r-1])
   {

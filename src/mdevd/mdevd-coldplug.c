@@ -2,6 +2,8 @@
 
 #include <sys/stat.h>
 #include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <errno.h>
@@ -18,51 +20,88 @@
 #define USAGE "mdevd-coldplug [ -v verbosity ] [ -s slashsys ] [ -O nlgroup ] [ -b kbufsz ]"
 #define dieusage() strerr_dieusage(100, USAGE)
 
-static char subsystem[PATH_MAX] = "" ;
-static char mdev[PATH_MAX] = "" ;
-
-static int scan_subdir (int fdat, char const *pathat, char const *list)
+struct trigger_s
 {
-  int r = 0 ;
+  unsigned int verbosity ;
+  int sync ;
+  char subsystem[NAME_MAX + 1] ;
+  char mdev[NAME_MAX + 1] ;
+  char path[PATH_MAX] ;
+} ;
+
+static int missing (int e)
+{
+  return e == ENOENT || e == ENOTDIR ;
+}
+
+static void scan_subdir (int fdat, char const *pathat, char const *list, char const *subsystem, struct trigger_s *last)
+{
   DIR *dir ;
-  direntry *d = 0 ;
-  direntry *lastd ;
   int fdlist = openat(fdat, list, O_RDONLY | O_DIRECTORY) ;
-  if (fdlist < 0) strerr_diefu4sys(111, "open ", pathat, "/", list) ;
+  if (fdlist < 0)
+  {
+    if (!missing(errno) && errno != EACCES && errno != EPERM)
+      strerr_diefu4sys(111, "open ", pathat, "/", list) ;
+    if (last->verbosity >= (missing(errno) ? 2u : 1u))
+      strerr_warnwu4sys("open ", pathat, "/", list) ;
+    return ;
+  }
   dir = fdopendir(fdlist) ;
   if (!dir) strerr_diefu4sys(111, "fdopendir ", pathat, "/", list) ;
   for (;;)
   {
-    lastd = d ;
+    direntry *d ;
     errno = 0 ;
     d = readdir(dir) ;
-    if (!d) break ;
+    if (!d)
+    {
+      if (errno) strerr_diefu4sys(111, "readdir ", pathat, "/", list) ;
+      break ;
+    }
     if (d->d_name[0] == '.') continue ;
     {
       int fd ;
+      ssize_t n ;
       size_t dlen = strlen(d->d_name) ;
       char fn[dlen + 8] ;
       memcpy(fn, d->d_name, dlen) ;
       memcpy(fn + dlen, "/uevent", 8) ;
       fd = openat(fdlist, fn, O_WRONLY) ;
-      if (fd < 0) continue ;
-      if (write(fd, "add\n", 4) < 4)
-        strerr_warnwu6sys("write to ", pathat, "/", list, "/", fn) ;
+      if (fd < 0)
+      {
+        if (last->verbosity >= (missing(errno) ? 2u : 1u))
+          strerr_warnwu6sys("open ", pathat, "/", list, "/", fn) ;
+        continue ;
+      }
+      do n = write(fd, "add\n", 4) ;
+      while (n < 0 && errno == EINTR) ;
+      if (n != 4)
+      {
+        if (n >= 0) errno = EIO ;
+        if (last->verbosity) strerr_warnwu6sys("write to ", pathat, "/", list, "/", fn) ;
+      }
+      else if (last->sync)
+      {
+        int len = snprintf(last->path, sizeof last->path, "%s/%s/%s", pathat, list, d->d_name) ;
+        if (len < 0 || (size_t)len >= sizeof last->path) last->path[0] = 0 ;
+        memcpy(last->mdev, d->d_name, dlen + 1) ;
+        memcpy(last->subsystem, subsystem, strlen(subsystem) + 1) ;
+      }
       close(fd) ;
-      r = 1 ;
     }
   }
-  if (errno) strerr_diefu4sys(111, "readdir ", pathat, "/", list) ;
-  if (r) strncpy(mdev, lastd->d_name, PATH_MAX) ;
   dir_close(dir) ;
-  return r ;
 }
 
-static int scan_dir (char const *path, int add_devices)
+static int scan_dir (char const *path, int add_devices, struct trigger_s *last)
 {
   DIR *dir ;
   int fdpath = open2(path, O_RDONLY | O_DIRECTORY) ;
-  if (fdpath < 0) return 0 ;
+  if (fdpath < 0)
+  {
+    if (!missing(errno)) strerr_diefu2sys(111, "open ", path) ;
+    return 0 ;
+  }
   dir = fdopendir(fdpath) ;
   if (!dir) strerr_diefu2sys(111, "fdopendir ", path) ;
   for (;;)
@@ -70,7 +109,11 @@ static int scan_dir (char const *path, int add_devices)
     direntry *d ;
     errno = 0 ;
     d = readdir(dir) ;
-    if (!d) break ;
+    if (!d)
+    {
+      if (errno) strerr_diefu2sys(111, "readdir ", path) ;
+      break ;
+    }
     if (d->d_name[0] == '.') continue ;
     if (add_devices)
     {
@@ -78,22 +121,19 @@ static int scan_dir (char const *path, int add_devices)
       char fn[dlen + 9] ;
       memcpy(fn, d->d_name, dlen) ;
       memcpy(fn + dlen, "/devices", 9) ;
-      if (scan_subdir(fdpath, path, fn))
-        strncpy(subsystem, d->d_name, PATH_MAX) ;
+      scan_subdir(fdpath, path, fn, d->d_name, last) ;
     }
-    else if (scan_subdir(fdpath, path, d->d_name))
-      strncpy(subsystem, d->d_name, PATH_MAX) ;
+    else scan_subdir(fdpath, path, d->d_name, d->d_name, last) ;
   }
-  if (errno) strerr_diefu2sys(111, "readdir ", path) ;
   dir_close(dir) ;
   return 1 ;
 }
 
 
-int main (int argc, char const *const *argv, char const *const *envp)
+int main (int argc, char const *const *argv)
 {
   char const *slashsys = "/sys" ;
-  unsigned int verbosity = 1 ;
+  struct trigger_s last = { .verbosity = 1 } ;
   unsigned int nlgroup = 0 ;
   unsigned int kbufsz = 1048576 ;
   int nlfd = -1 ;
@@ -106,14 +146,14 @@ int main (int argc, char const *const *argv, char const *const *envp)
       if (opt == -1) break ;
       switch (opt)
       {
-        case 'v' : if (!uint0_scan(l.arg, &verbosity)) dieusage() ; break ;
-        case 's' : slashsys = l.arg ; break ;
+        case 'v' : if (!uint0_scan(l.arg, &last.verbosity)) dieusage() ; break ;
+        case 's' : if (l.arg[0] != '/') dieusage() ; slashsys = l.arg ; break ;
         case 'O' : if (!uint0_scan(l.arg, &nlgroup)) dieusage() ; break ;
         case 'b' : if (!uint0_scan(l.arg, &kbufsz)) dieusage() ; break ;
         default : dieusage() ;
       }
     }
-    argc -= l.ind ; argv += l.ind ;
+    if (argc != l.ind) dieusage() ;
   }
 
   nlgroup &= ~1 ;
@@ -123,36 +163,49 @@ int main (int argc, char const *const *argv, char const *const *envp)
     if (nlfd == -1)
       strerr_diefu1sys(111, "init netlink") ;
     if (ndelay_off(nlfd) == -1)
-      strerr_diefu1sys(111, "make netlink socket non-blocking") ;
+      strerr_diefu1sys(111, "make netlink socket blocking") ;
+    last.sync = 1 ;
   }
 
  /* Trigger the uevents */
   {
     size_t slashsyslen = strlen(slashsys) ;
+    if (slashsyslen >= PATH_MAX - sizeof("/subsystem")) dieusage() ;
     char fn[slashsyslen + 11] ;
     memcpy(fn, slashsys, slashsyslen) ;
     memcpy(fn + slashsyslen, "/subsystem", 11) ;
-    if (!scan_dir(fn, 1))
+    if (!scan_dir(fn, 1, &last))
     {
       memcpy(fn + slashsyslen + 1, "class", 6) ;
-      if (!scan_dir(fn, 0)) strerr_diefu2sys(111, "open ", fn) ;
+      if (!scan_dir(fn, 0, &last)) strerr_diefu2sys(111, "open ", fn) ;
       memcpy(fn + slashsyslen + 1, "bus", 4) ;
-      if (!scan_dir(fn, 1)) strerr_diefu2sys(111, "open ", fn) ;
+      if (!scan_dir(fn, 1, &last)) strerr_diefu2sys(111, "open ", fn) ;
     }
   }
 
  /* Wait for the last triggered uevent to be processed */
-  if (nlgroup && subsystem[0] && mdev[0])
+  if (last.mdev[0])
   {
+    char root[PATH_MAX] ;
+    char path[PATH_MAX] ;
+    char const *devpath = 0 ;
     struct uevent_s event ;
-    for (;;) if (mdevd_uevent_read(nlfd, &event, 0, verbosity))
+
+   /* The kernel path identifies the device even if its listing name or subsystem differs. */
+    if (last.path[0] && realpath(slashsys, root) && realpath(last.path, path))
     {
-      char const *x = mdevd_uevent_getvar(&event, "ACTION") ;
-      if (strcmp(x, "add")) continue ;
-      x = mdevd_uevent_getvar(&event, "SUBSYSTEM") ;
-      if (strcmp(x, subsystem)) continue ;
-      x = strrchr(mdevd_uevent_getvar(&event, "DEVPATH"), '/') + 1 ;
-      if (!strcmp(x, mdev)) break ;
+      size_t len = root[1] ? strlen(root) : 0 ;
+      if (!strncmp(path, root, len) && !strncmp(path + len, "/devices/", 9))
+        devpath = path + len ;
+    }
+    for (;;) if (mdevd_uevent_read(nlfd, &event, 0, last.verbosity))
+    {
+      char const *action = mdevd_uevent_getvar(&event, "ACTION") ;
+      char const *subsystem = mdevd_uevent_getvar(&event, "SUBSYSTEM") ;
+      char const *path = mdevd_uevent_getvar(&event, "DEVPATH") ;
+      if (!action || strcmp(action, "add") || !subsystem || !*subsystem || !path || path[0] != '/') continue ;
+      if (devpath ? !strcmp(path, devpath) :
+          !strcmp(subsystem, last.subsystem) && !strcmp(strrchr(path, '/') + 1, last.mdev)) break ;
     }
   }
 

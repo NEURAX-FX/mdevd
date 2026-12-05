@@ -1,0 +1,99 @@
+<html>
+  <head>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark light" />
+    <meta http-equiv="Content-Type" content="text/html; charset=UTF-8" />
+    <meta http-equiv="Content-Language" content="en" />
+    <title>mdevd: the mdevd-sync program</title>
+    <meta name="Description" content="mdevd: the mdevd-sync program" />
+  </head>
+<body>
+
+<p>
+<a href="index.html">mdevd</a><br />
+<a href="mdevd.html">The <tt>mdevd</tt> program</a>
+</p>
+
+<h1> The <tt>mdevd-sync</tt> program </h1>
+
+<p>
+ <tt>mdevd-sync</tt> is a short-lived helper for running
+ <tt>systemd-udevd</tt> with a separate device-node creator. It checks the
+ device node for the current event and, if necessary, waits for
+ <a href="mdevd.html">mdevd</a> to finish handling events through the
+ event's sequence number. Udev remains responsible for device policy.
+</p>
+
+<h2> Interface </h2>
+
+<pre>
+     mdevd-sync [ -q <em>seqfile</em> ] [ -t <em>milliseconds</em> ] [ -d <em>slashdev</em> ] [ -s <em>slashsys</em> ] [ -F ]
+</pre>
+
+<p>
+ Event data comes from the environment, as supplied by udev. The helper
+ handles <tt>add</tt> and <tt>change</tt> events with a device name, major
+ and minor numbers, and a numeric <tt>SEQNUM</tt>. It checks the node's
+ character or block type and device number without following a final
+ symlink. A matching node is ready immediately, even if the daemon has
+ not published the sequence yet. Otherwise the helper waits for the
+ watermark or a timeout, and checks the node again after the watermark is
+ reached. A later watermark does not prove the exact event was seen:
+ events can be lost or sequence numbers can have gaps. The path, type and
+ device number check matters even when the watermark has advanced far
+ enough.
+</p>
+
+<h2> Options </h2>
+
+<ul>
+ <li> <tt>-q</tt>&nbsp;<em>seqfile</em>&nbsp;: read this absolute path;
+ use the same path as <tt>mdevd -q</tt>. Default: <tt>/run/mdevd/seq</tt>. </li>
+ <li> <tt>-t</tt>&nbsp;<em>milliseconds</em>&nbsp;: bound the barrier wait.
+ Default: 500 milliseconds. </li>
+ <li> <tt>-d</tt>&nbsp;<em>slashdev</em>&nbsp;: use this device directory
+ instead of <tt>/dev</tt>. It must refer to the same device tree viewed by
+ mdevd and the caller's later policy rules. </li>
+ <li> <tt>-s</tt>&nbsp;<em>slashsys</em>&nbsp;: use this sysfs directory
+ instead of <tt>/sys</tt>. </li>
+ <li> <tt>-F</tt>&nbsp;: explicitly allow fallback creation. Only on
+ timeout or daemon unavailability, and only if the event matches a device
+ in sysfs, may the helper fill in the missing node. It never overwrites an
+ existing entry and never tries fallback if the daemon reached the event's
+ sequence but the correct node is absent. The supplied udev rule does not
+ use <tt>-F</tt>. </li>
+</ul>
+
+<h2> Result property </h2>
+
+<p>
+ The helper writes one <tt>MDEVD_SYNC=<em>result</em></tt> line and exits
+ 0 when it reports an outcome, so an <tt>IMPORT{program}</tt> rule can
+ import failures as well as successes. Invalid command-line usage exits 100.
+</p>
+
+<dl>
+ <dt><tt>ready</tt></dt><dd>A matching node is present.</dd>
+ <dt><tt>missing</tt></dt><dd>The daemon reached the sequence but the
+ matching node was not present.</dd>
+ <dt><tt>timeout</tt></dt><dd>The wait expired before the barrier was reached.</dd>
+ <dt><tt>unavailable</tt></dt><dd>No live daemon watermark was available.</dd>
+ <dt><tt>fallback</tt></dt><dd>The explicitly enabled fallback supplied the node.</dd>
+ <dt><tt>error</tt></dt><dd>The helper encountered an error.</dd>
+ <dt><tt>ignored</tt></dt><dd>The environment did not describe an eligible event.</dd>
+</dl>
+
+<h2> Udev integration </h2>
+
+<p>
+ The <tt>examples/systemd/00-mdevd-sync.rules</tt> rule runs
+ <tt>IMPORT{program}="/usr/local/bin/mdevd-sync"</tt> early for eligible
+ events, before the usual udev rules act on the node. Ensure it sorts
+ before your local policy rules. The rule does not gate normal udev policy
+ on success; a timeout or missing node is reported, not silently repaired.
+ Use the matching service and drop-ins in <tt>examples/systemd/</tt> and see
+ <tt>examples/systemd/README</tt> for setup and boot ordering.
+</p>
+
+</body>
+</html>

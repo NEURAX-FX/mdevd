@@ -1,0 +1,58 @@
+mdevd inside an Incus or LXC system container
+============================================
+
+Keep the container manager's /dev, mounts and security policy. In a typical
+system container /dev is tmpfs and the manager injects nodes such as console,
+null and ptmx and mounts devpts. Do not mount another tmpfs over these, and
+do not point guest mdevd at a host /dev or host /sys tree. The manager should
+continue to supply devices required before guest userspace starts.
+
+For a guest with read-only sysfs, a node-only daemon can seed missing entries
+from the guest's visible /sys/dev/{char,block} at startup without requesting
+any kernel events. For example, inside a guest where the relevant device
+creation is permitted, run this in the foreground under the guest supervisor:
+
+    install -d -m 0755 /run/mdevd
+    /usr/local/bin/mdevd -f /dev/null -u -p -q /run/mdevd/seq
+
+On a systemd guest, ../systemd/mdevd.service can run this daemon early at boot.
+Use that guide's udev rule and drop-ins only if the guest actually runs udev
+against the same /dev and sysfs; many distributions skip udev in containers
+with read-only /sys. Do not clear those conditions to force udev to run. Do
+not use -C, mdevd-coldplug or udevadm trigger for read-only sysfs. Adjust paths
+if your binaries are installed outside /usr/local/bin.
+
+Optional: install mdevd-nodes.conf as /etc/mdevd-nodes.conf in the guest and
+append `-T /etc/mdevd-nodes.conf` to the daemon command for the sample directory
+and link. The entries only fill missing paths, preserving existing mounts and
+links. Use -M with a reviewed file if you also need module-advertised nodes;
+a container's modules.devname may be absent or not describe devices intended
+for the guest. Omit -m unless the running kernel's list is appropriate.
+
+Sysfs visibility, netlink event delivery, node creation and permission to use
+a node are separate. A successful scan does not grant device access, and it
+cannot find a host device the guest cannot see. Guest hotplug depends on what
+the kernel and container manager deliver to the guest; the startup scan is not
+a recurring hotplug mechanism. If mknod is denied, use the manager to pass
+through individual approved devices. For example, with Incus an administrator
+can add a specific host device to the intended instance, not a shared profile:
+
+    incus config device add INSTANCE serial unix-char source=/dev/ttyUSB0 path=/dev/ttyUSB0
+
+For LXC, an administrator can opt to bind-mount only the approved device in
+that guest's configuration. This example assumes the host device exists at
+container startup:
+
+    lxc.mount.entry = /dev/ttyUSB0 dev/ttyUSB0 none bind,create=file 0 0
+
+If the guest has a restrictive device cgroup, allow only that device's
+verified type and number. For example, on cgroup v2 with character device
+188:0 and a need for both read and write access:
+
+    lxc.cgroup2.devices.allow = c 188:0 rw
+
+These are host-side options for an approved device, not requirements to run
+mdevd. A plain LXC bind mount is not a hotplug subscription.
+Do not make the guest privileged, disable confinement, or allow all devices
+to make mknod work. Prefer manager-supplied nodes if the guest cannot create
+its own. Neither mdevd nor mdevd-sync bypasses these restrictions.

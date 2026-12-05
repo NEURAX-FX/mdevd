@@ -1,0 +1,65 @@
+mdevd and systemd-udevd on the same /dev
+=======================================
+
+Use this opt-in setup when a writable tmpfs /dev needs a node creator and
+systemd-udevd must still apply the distribution's rules. If a working devtmpfs
+already creates nodes, keep it: this setup is normally unnecessary. Do not
+mount a new filesystem over a running system's /dev. The final /dev and /run,
+and the installed binaries and their dependencies, must be available during
+early boot, without first needing udev to make their backing devices usable.
+Keep the standard nodes the init system needs before it can launch a
+service (in particular /dev/null and /dev/console); the initramfs or
+container manager must supply them on a fresh tmpfs.
+Do not run another mdev service against the same /dev.
+
+On a staged system image or during a planned boot configuration change:
+
+1. Build/install mdevd, mdevd-sync, and mdevd-coldplug (see INSTALL). The files
+   below assume ./configure --prefix=/usr/local; if using another bindir,
+   edit the ExecStart paths, RequiresMountsFor paths and IMPORT command to
+   match. Install binaries, configuration and the runtime directory under
+   administrator control, not in paths writable by untrusted users.
+2. Install mdevd.service in /etc/systemd/system/ and 00-mdevd-sync.rules in
+   /etc/udev/rules.d/. Install the two 10-mdevd.conf files in the corresponding
+   /etc/systemd/system/systemd-udevd.service.d/ and
+   /etc/systemd/system/systemd-udev-trigger.service.d/ directories. Check your
+   distribution uses these unit names and that no local/distro device policy
+   runs before the 00 rule. Leave the vendor socket units unchanged.
+3. For the next boot, the drop-ins pull in mdevd whenever the vendor units
+   start. To also nominate mdevd directly for early boot, use
+   `systemctl enable mdevd.service` (do not use --now as a substitute for boot
+   ordering). Test by booting the staged image. For systemd versions without
+   Type=notify-reload (before v253), use Type=notify and add
+   `ExecReload=/bin/kill -HUP $MAINPID`; this sends SIGHUP but does not wait
+   for reload completion. Adjust the kill path if required.
+
+The kernel socket can queue events as usual. Both the vendor trigger and the
+udev daemon are ordered after mdevd's readiness, which follows its local sysfs
+scan. The vendor trigger still replays kernel events for udev policy; mdevd
+neither triggers its own replay nor forwards a second copy of the live events.
+The daemons receive hotplug independently. On add/change with a device and
+SEQNUM, the early rule checks/waits before later rules, for at most 500 ms
+of barrier wait. Its MDEVD_SYNC property is diagnostic: failing to establish
+readiness does not stop later rules, and Wants= does not stop udev if mdevd
+fails to start. The rule never requests fallback creation. Socket buffering
+is finite, and neither boot ordering nor a watermark guarantees every event
+was seen. See doc/mdevd-sync.html for results and their limits.
+For local rules that must never run without the node, match
+`ENV{MDEVD_SYNC}=="ready"` on those rules. Standard udev rules cannot
+conditionally skip all later distribution rule files.
+
+`systemctl reload mdevd.service` re-reads the configured files; it does not
+rescan sysfs or re-run the vendor trigger. To add administrator-owned static
+entries, use -T and/or -m (or -M) in ExecStart; entries are fill-only. If they
+also need udev static policy, arrange for them to exist before udev applies
+that policy. The sample does not change any udev rules other than importing
+MDEVD_SYNC, and makes no change to device access restrictions.
+
+Standalone mdevd only: mdevd-coldplug.service is an optional alternative to
+the vendor trigger, not an extra step. With no udev integration installed and
+writable sysfs, install it in /etc/systemd/system/ and enable it if you want
+one kernel replay per boot. Adapt mdevd.service to your normal mdev.conf if
+mdevd is the policy manager. Do not combine this unit with -C or a second
+trigger. The unit waits for mdevd to be ready before emitting events, not for
+all queued events to finish processing. For a node-only guest with read-only
+sysfs use the startup scan, not replay (see ../incus/README).

@@ -40,8 +40,8 @@ kernel spawns an instance of mdev per uevent; for every uevent,
 mdev has to parse its configuration file. By contrast, mdevd is
 a daemon: it's long-lived, and there is only one instance,
 reading a series of uevents and
-performing actions without forking; the configuration file is
-read and parsed only once. </li>
+performing actions without forking itself for each event; the configuration
+file is not re-parsed for each event. </li>
  <li> Even though mdev can now be run as a daemon, via the <tt>-d</tt>
 option, there are still <a href="index.html#mdev">technical advantages</a>
 to running mdevd over mdev. </li>
@@ -50,12 +50,15 @@ to running mdevd over mdev. </li>
 <h2> Interface </h2>
 
 <pre>
-     mdevd [ -v <em>verbosity</em> ] [ -D <em>notif</em> ] [ -I <em>intake</em> ] [ -o <em>outputfd</em> ] [ -I <em>intake</em> ] [ -O <em>nlgroups</em> ] [ -b <em>kbufsz</em> ] [ -f <em>conffile</em> ] [ -n | -N ] [ -s <em>slashsys</em> ] [ -d <em>slashdev</em> ] [ -F <em>fwbase</em> ] [ -C ]
+     mdevd [ -v <em>verbosity</em> ] [ -D <em>notif</em> ] [ -I <em>intake</em> ] [ -o <em>outputfd</em> ] [ -O <em>nlgroups</em> ] [ -b <em>kbufsz</em> ] [ -f <em>conffile</em> ] [ -n | -N ] [ -s <em>slashsys</em> ] [ -d <em>slashdev</em> ] [ -F <em>fwbase</em> ] [ -C ]
+           [ -u ] [ -T <em>staticconf</em> ] [ -m | -M <em>devnamefile</em> ] [ -p | -P ] [ -q <em>seqfile</em> ]
 </pre>
 
 <ul>
- <li> mdevd reads and parses its configuration file <tt>/etc/mdev.conf</tt>. </li>
- <li> It then connects to the netlink and reads from it, waiting for uevents.
+ <li> mdevd reads its configuration (by default <tt>/etc/mdev.conf</tt>),
+opens the netlink socket, and completes any static setup and requested
+startup sysfs scan before signaling readiness. </li>
+ <li> It handles incoming uevents in the foreground until told to stop. </li>
  <li> It exits 0 on a SIGTERM. </li>
 </ul>
 
@@ -76,7 +79,9 @@ to running mdevd over mdev. </li>
 </p>
 
 <ul>
- <li> SIGHUP: re-read the configuration file </li>
+ <li> SIGHUP: re-read <tt>mdev.conf</tt> and apply the configured static
+declarations and/or <tt>modules.devname</tt> again. This does not re-run the
+startup sysfs scan or trigger a kernel replay. </li>
  <li> SIGTERM: exit as soon as possible </li>
 </ul>
 
@@ -86,13 +91,10 @@ to running mdevd over mdev. </li>
  <li> <tt>-v</tt>&nbsp;<em>verbosity</em>&nbsp;: be more or less verbose.
 Default verbosity is 1. 0 will only print fatal error messages, 3 or more
 is seriously verbose debugging. </li>
- <li> <tt>-D</tt>&nbsp;<em>notif</em>&nbsp;: when ready
-(actually listening to the netlink),
-write a newline to file descriptor <em>notif</em> then close it.
-This allows mdevd to use the
-<a href="//skarnet.org/software/s6/notifywhenup.html">s6 mechanism to notify
-readiness</a>. <em>notif</em> cannot be lesser than 3.
-If this option is not given, no readiness notification is sent. </li>
+ <li> <tt>-D</tt>&nbsp;<em>notif</em>&nbsp;: when ready, write a newline
+to file descriptor <em>notif</em> and close it. This supports the
+<a href="//skarnet.org/software/s6/notifywhenup.html">s6 readiness protocol</a>.
+<em>notif</em> must be at least 3. This does not affect systemd notifications. </li>
  <li> <tt>-o</tt>&nbsp;<em>outputfd</em>&nbsp;: send a copy of the complete
 uevent, with possible new fields, to file descriptor <em>outputfd</em>,
 <strong>after</strong> mdevd has handled them. (This can serve as a
@@ -125,11 +127,12 @@ meaning 1 MiB, which should be
 enough for most systems; if you're getting "missed events" warnings
 from mdevd at coldplug time, try increasing this number. </li>
  <li> <tt>-n</tt>&nbsp;: dry run. mdevd will not create or delete
-device nodes, and it will not spawn commands. Instead, it will print to stdout
-the actions it would have performed. </li>
- <li> <tt>-N</tt>&nbsp;: configuration file test. mdevd will not run, it will
-only parse its configuration file and exit 0 on success or nonzero (with an
-error message) on failure. This option overrides, and is overridden by, <tt>-n</tt>. </li>
+device nodes, spawn commands, replay events, or publish the sequence file.
+It logs the actions it would have performed. </li>
+ <li> <tt>-N</tt>&nbsp;: configuration test. Check <tt>mdev.conf</tt> and
+any selected static declarations or <tt>modules.devname</tt> without starting
+the daemon or creating nodes. Exit zero on success and nonzero on invalid
+configuration. This option overrides, and is overridden by, <tt>-n</tt>. </li>
  <li> <tt>-f</tt>&nbsp;<em>conffile</em>&nbsp;: read the configuration
 file from <em>conffile</em>. Default is <tt>/etc/mdev.conf</tt>.
 <em>conffile</em> must be an absolute path. </li>
@@ -142,18 +145,105 @@ are to be found in  <em>slashdev</em>. Default is <tt>/dev</tt>.
  <li> <tt>-F</tt>&nbsp;<em>fwbase</em>&nbsp;: assume the firmware files, if any,
 are to be found in  <em>fwbase</em>. Default is <tt>/lib/firmware</tt>.
 <em>fwbase</em> must be an absolute path. </li>
- <li> <tt>-C</tt>&nbsp;: after initialization (when mdevd is ready), invoke
-<a href="mdevd-coldplug.html">mdevd-coldplug</a>, so that a coldplug is
-automatically performed when mdevd starts. This option should only be used
-in situations where a drop-in replacement for <tt>mdev -d</tt> is needed, because
-it has the drawback of performing a coldplug every time mdevd is started &mdash;
-including when mdevd is killed and restarted. By default, mdevd does not perform
-a coldplug when it starts, and it is up to the administrator to properly organize
-their boot scripts to run <a href="mdevd-coldplug.html">mdevd-coldplug</a> once,
-at boot time, when mdevd is ready. The <tt>examples/s6-rc</tt> subdirectory of
-the mdevd package shows a way to do this with the
-<a href="//skarnet.org/software/s6-rc/">s6-rc</a> service manager. </li>
+ <li> <tt>-C</tt>&nbsp;: after initialization, start
+<a href="mdevd-coldplug.html">mdevd-coldplug</a> to request a kernel replay.
+This requires writable sysfs and runs on every daemon start, including
+restarts, but not in dry-run or configuration-test mode. Readiness does not
+wait for replayed events to be handled. Usually a separate boot service or
+<tt>udevadm trigger</tt> should do the replay once, after mdevd is ready.
+Do not combine these mechanisms. See <tt>examples/s6-rc</tt> and
+<tt>examples/systemd</tt> for ordering examples. </li>
+ <li> <tt>-u</tt>&nbsp;: node-only mode. For device <tt>add</tt> and
+<tt>change</tt> events, fill a missing node under its kernel name using the
+event's mode and owner when provided (otherwise <tt>0600 root:root</tt>).
+Existing entries are not replaced or re-permissioned. On <tt>remove</tt>,
+remove only a node of the matching type and device number. The matching
+<tt>mdev.conf</tt> rule can still suppress a node with <tt>!</tt>, but normal
+rule ownership, mode, renaming, aliases, commands and firmware loading are
+not performed. When using udev for policy, the example uses
+<tt>-f /dev/null</tt> to avoid applying local mdev rules. </li>
+ <li> <tt>-T</tt>&nbsp;<em>staticconf</em>&nbsp;: apply static declarations
+from an absolute file or directory path. A directory supplies its
+non-hidden <tt>*.conf</tt> files in sorted order. See the format below. </li>
+ <li> <tt>-m</tt>&nbsp;: seed nodes listed in the running kernel's
+<tt>modules.devname</tt> file. Look in <tt>/lib/modules/&lt;release&gt;/</tt>,
+then <tt>/usr/lib/modules/&lt;release&gt;/</tt>. No nodes are seeded if the
+default file is absent. </li>
+ <li> <tt>-M</tt>&nbsp;<em>devnamefile</em>&nbsp;: use the specified
+absolute <tt>modules.devname</tt> path instead of the default search. </li>
+ <li> <tt>-p</tt>&nbsp;: populate device nodes from the visible sysfs device
+inventory (<tt>dev/char</tt> and <tt>dev/block</tt> under <em>slashsys</em>)
+at startup. The scan works with read-only sysfs because it processes local
+synthetic add events without writing to sysfs, launching commands or
+forwarding those events. It does not run on reload and does not execute
+udev rules. This scan defaults on in <tt>-u</tt> mode and off otherwise.
+<tt>-P</tt> disables it. </li>
+ <li> <tt>-q</tt>&nbsp;<em>seqfile</em>&nbsp;: publish the daemon PID and a
+monotonic numeric watermark of handled <tt>SEQNUM</tt>s at this absolute
+path. It starts at zero for each daemon instance and advances after event
+handling; it is not a per-device acknowledgement or a guarantee that the
+node was created. There is no publication unless requested. Use one writer
+per file and a protected runtime directory, as in the sample path
+<tt>/run/mdevd/seq</tt>. See <a href="mdevd-sync.html">mdevd-sync</a>. </li>
 </ul>
+
+<h2> Supervision </h2>
+
+<p>
+ When <tt>NOTIFY_SOCKET</tt> is set, mdevd sends <tt>READY=1</tt> after
+startup setup, <tt>RELOADING=1</tt> when reloading (then <tt>READY=1</tt>
+when finished), and <tt>STOPPING=1</tt> when stopping. The unit in
+<tt>examples/systemd/mdevd.service</tt> uses <tt>Type=notify-reload</tt>.
+This readiness is local to mdevd; it does not mean kernel replay or udev's
+rules have finished. The s6 <tt>-D</tt> notification is a separate one-shot
+startup notification and may be used independently.
+</p>
+
+<h2> Static device declarations </h2>
+
+<p>
+ Both <tt>-T</tt> and <tt>-m</tt>/<tt>-M</tt> apply at startup and on
+<tt>SIGHUP</tt>. These declarations fill only missing paths: they do not
+replace or change permissions on existing entries, and removing a
+declaration does not remove an existing entry. Only load files controlled
+by the administrator.
+</p>
+
+<pre>
+    c NAME MAJOR MINOR[-MINORHI] [MODE [OWNER]]
+    b NAME MAJOR MINOR[-MINORHI] [MODE [OWNER]]
+    d NAME [MODE [OWNER]]
+    l NAME TARGET
+</pre>
+
+<p>
+ Use one declaration per line; blank lines and lines beginning with
+<tt>#</tt> are ignored. <tt>NAME</tt> is relative to <em>slashdev</em> and
+may not contain empty, <tt>.</tt> or <tt>..</tt> components. <tt>c</tt> and <tt>b</tt> create
+character and block nodes, <tt>d</tt> makes a directory, and <tt>l</tt>
+makes a symbolic link with the given <tt>TARGET</tt>. Mode is octal,
+defaulting to <tt>0600</tt> for device nodes and <tt>0755</tt> for directories.
+Owner is <tt>user[:group]</tt>, with names or numeric IDs; omitted IDs
+default to zero.
+</p>
+
+<p>
+ For character and block nodes, an inclusive minor range can contain up to
+4096 entries. In their names <tt>%n</tt> is the zero-based index in the
+range, <tt>%m</tt> the minor number, <tt>%M</tt> the major number and
+<tt>%%</tt> a literal percent sign. Use <tt>%n</tt> or <tt>%m</tt> so each
+entry in a multi-node range has a distinct name. For example, a name
+<tt>example%n</tt> with minor range <tt>64-67</tt> expands from
+<tt>example0</tt> (minor 64) to <tt>example3</tt> (minor 67).
+</p>
+
+<p>
+ <tt>modules.devname</tt>, generated by <tt>depmod</tt>, has rows of the
+form <tt>MODULE NAME TYPEMAJOR:MINOR</tt>, for example
+<tt>fuse fuse c10:229</tt>. mdevd creates the specified character or block
+node with <tt>0600 root:root</tt>; it does not load the module or grant
+permission to use the device.
+</p>
 
 <h2> Configuration file </h2>
 
