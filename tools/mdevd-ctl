@@ -1,0 +1,3198 @@
+#!/usr/bin/python3
+"""mdevd-ctl: LazyVim-style TUI & CLI device policy controller for mdevd + systemd-udevd.
+
+Enumerates all kernel char/block devices from sysfs, evaluates them with the
+exact first-match semantics of mdevd and /etc/mdevd-udev/allow.awk, lets you
+whitelist/blacklist individual devices, controller paths, or whole subsystems,
+edit /etc/mdev.conf rules, preview diffs, validate, and apply live.
+"""
+
+from __future__ import annotations
+
+import argparse
+import curses
+import dataclasses
+import difflib
+import grp
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+DEFAULT_CONF = Path("/etc/mdev.conf")
+DEFAULT_SYS = Path("/sys")
+DEFAULT_DEV = Path("/dev")
+DEFAULT_ALLOW_AWK = Path("/etc/mdevd-udev/allow.awk")
+DEFAULT_TRIGGER = Path("/etc/mdevd-udev/trigger")
+DEFAULT_MDEVD = Path("/usr/local/bin/mdevd")
+DEFAULT_BACKUP_DIR = Path("/var/backups/mdevd-ctl")
+
+OVERRIDE_START = "# >>> mdevd-ctl overrides (managed by mdevd-ctl; first-match precedence) >>>"
+OVERRIDE_END = "# <<< mdevd-ctl overrides <<<"
+
+# Core container/system nodes never unlinked automatically by cleanup.
+PROTECTED_CORE_NODES = frozenset({
+    "null", "zero", "full", "random", "urandom", "tty", "ptmx", "console",
+})
+
+ERE_META = re.compile(r"([.^$*+?()\[\]{}|\\])")
+VALID_ENV_KEY = re.compile(r"^[A-Za-z0-9_]+$")
+VALID_OWNER = re.compile(r"^[0-9]+:[0-9]+$")
+VALID_MODE = re.compile(r"^[0-7]{1,4}$")
+
+
+def ere_escape(text: str) -> str:
+    """Escape a literal string for POSIX ERE (mdevd, gawk, Python re)."""
+    escaped = ERE_META.sub(r"\\\1", text)
+    # Semicolon and whitespace are syntax delimiters in mdev.conf; match any char if ever present.
+    escaped = re.sub(r"[;\s]", ".", escaped)
+    return escaped
+
+
+def sanitize_text(text: str) -> str:
+    return "".join(ch if ch.isprintable() and ord(ch) >= 32 else " " for ch in text)
+
+
+def parse_mode_str(mode_int: int) -> str:
+    return f"{stat.S_IMODE(mode_int):04o}"
+
+
+def owner_str(uid: int, gid: int) -> str:
+    try:
+        u = pwd.getpwuid(uid).pw_name
+    except KeyError:
+        u = str(uid)
+    try:
+        g = grp.getgrgid(gid).gr_name
+    except KeyError:
+        g = str(gid)
+    return f"{u}:{g}"
+
+
+# ---------------------------------------------------------------------------
+# Data Model: Rules & Devices
+# ---------------------------------------------------------------------------
+
+@dataclasses.dataclass
+class Rule:
+    line_no: int
+    raw: str
+    selector: str
+    env_specs: list[tuple[str, str]]
+    env_regexes: list[tuple[str, re.Pattern[str]]]
+    name_pattern: str
+    name_regex: re.Pattern[str]
+    owner: str
+    mode: str
+    allow: bool
+    is_override: bool
+    is_catchall: bool
+    enabled: bool = True
+    override_scope: str = ""  # "device" | "path" | "subsystem" | "custom"
+
+    def formatted(self) -> str:
+        base = f"{self.selector} {self.owner} {self.mode}"
+        if not self.allow:
+            base += " !"
+        return base if self.enabled else f"# {base}"
+
+    def matches(self, dev: Device) -> bool:
+        if not self.enabled:
+            return False
+        for key, rx in self.env_regexes:
+            val = dev.env_value(key)
+            if val is None or rx.search(val) is None:
+                return False
+        return self.name_regex.fullmatch(dev.devname) is not None
+
+    def scope_label(self) -> str:
+        if self.is_catchall:
+            return "default"
+        if self.is_override:
+            return f"ovr:{self.override_scope or 'custom'}"
+        return "base"
+
+
+@dataclasses.dataclass
+class Device:
+    kind: str  # "char" | "block"
+    major: int
+    minor: int
+    devname: str  # relative to /dev, e.g. "nvme1n1", "dri/card1"
+    subsystem: str
+    devpath: str  # e.g. "/devices/platform/..."
+    syspath: Path
+    uevent: dict[str, str]
+    info: str
+    controller: str
+    dev_exists: bool
+    dev_matches: bool
+    dev_mode: str
+    dev_owner: str
+    # Computed policy fields
+    allowed: bool = True
+    base_allowed: bool = True
+    matched_rule: Rule | None = None
+    base_rule: Rule | None = None
+    override_state: str = "inherit"  # "allow" | "deny" | "inherit"
+    exact_override: Rule | None = None
+
+    @property
+    def key(self) -> tuple[str, str]:
+        return (self.subsystem, self.devname)
+
+    @property
+    def dev_id(self) -> str:
+        return f"{'b' if self.kind == 'block' else 'c'}{self.major}:{self.minor}"
+
+    @property
+    def majmin(self) -> str:
+        return f"{self.major}:{self.minor}"
+
+    @property
+    def devnode(self) -> str:
+        return f"/dev/{self.devname}"
+
+    def env_value(self, key: str) -> str | None:
+        if key == "SUBSYSTEM":
+            return self.subsystem
+        if key == "DEVPATH":
+            return self.devpath
+        if key == "DEVNAME":
+            return self.devnode
+        if key == "MAJOR":
+            return str(self.major)
+        if key == "MINOR":
+            return str(self.minor)
+        return self.uevent.get(key)
+
+    def read_udev_info(self) -> tuple[list[str], dict[str, str]]:
+        """Lazily read symlinks and properties from /run/udev/data."""
+        record = Path("/run/udev/data") / self.dev_id
+        symlinks: list[str] = []
+        props: dict[str, str] = {}
+        try:
+            for line in record.read_text(errors="replace").splitlines():
+                if line.startswith("S:"):
+                    symlinks.append(line[2:])
+                elif line.startswith("E:") and "=" in line[2:]:
+                    k, v = line[2:].split("=", 1)
+                    props[k] = v
+        except OSError:
+            pass
+        return symlinks, props
+
+
+# ---------------------------------------------------------------------------
+# Sysfs Device Enumeration
+# ---------------------------------------------------------------------------
+
+def _read_small(path: Path) -> str:
+    try:
+        return path.read_text(errors="replace").strip()
+    except OSError:
+        return ""
+
+
+def _human_size_sectors(sectors_str: str) -> str:
+    try:
+        b = int(sectors_str) * 512
+    except ValueError:
+        return ""
+    if b <= 0:
+        return ""
+    units = ("B", "KiB", "MiB", "GiB", "TiB")
+    val = float(b)
+    for u in units:
+        if val < 1024.0 or u == units[-1]:
+            return f"{val:.1f}{u}" if u != "B" else f"{int(val)}B"
+        val /= 1024.0
+    return ""
+
+
+def _extract_controller(devpath: str, subsystem: str) -> str:
+    """Derive a meaningful parent controller path prefix for group rules."""
+    parts = [p for p in devpath.split("/") if p]
+    # e.g. /devices/platform/soc/1a000000.camisp/video4linux/video6 -> /devices/platform/soc/1a000000.camisp
+    if len(parts) >= 4 and parts[0] == "devices" and parts[1] == "platform":
+        if parts[2] == "soc" and len(parts) >= 5:
+            return "/" + "/".join(parts[:4])
+        return "/" + "/".join(parts[:3])
+    # /devices/pci0000:00/...
+    if len(parts) >= 4 and parts[0] == "devices" and parts[1].startswith("pci"):
+        return "/" + "/".join(parts[:3])
+    # /devices/virtual/<subsys>/<dev> -> /devices/virtual/<subsys>
+    if len(parts) >= 3 and parts[0] == "devices" and parts[1] == "virtual":
+        return "/" + "/".join(parts[:3])
+    if len(parts) >= 2:
+        return "/" + "/".join(parts[:-1])
+    return devpath
+
+
+def _extract_info(path: Path, subsystem: str, uevent: dict[str, str]) -> str:
+    if subsystem == "video4linux":
+        name = _read_small(path / "name")
+        if name:
+            return sanitize_text(name)
+    elif subsystem == "media":
+        model = _read_small(path / "model")
+        if model:
+            return sanitize_text(model)
+    elif subsystem == "block":
+        bits: list[str] = []
+        size = _human_size_sectors(_read_small(path / "size"))
+        if size:
+            bits.append(size)
+        backing = _read_small(path / "loop" / "backing_file")
+        if backing:
+            bits.append(backing)
+        dm_name = _read_small(path / "dm" / "name")
+        if dm_name:
+            bits.append(f"dm:{dm_name}")
+        partname = uevent.get("PARTNAME", "")
+        if partname:
+            bits.append(f"part:{partname}")
+        model = _read_small(path / "device" / "model")
+        if model:
+            bits.append(model)
+        if bits:
+            return sanitize_text(" ".join(bits))
+    elif subsystem == "input":
+        name = _read_small(path / "device" / "name") or _read_small(path / "name")
+        if name:
+            return sanitize_text(name)
+    elif subsystem == "usb":
+        prod = _read_small(path / "product")
+        mfg = _read_small(path / "manufacturer")
+        if prod or mfg:
+            return sanitize_text(f"{mfg} {prod}".strip())
+    elif subsystem == "sound":
+        card_id = _read_small(path / "device" / "id")
+        if card_id:
+            return sanitize_text(card_id)
+    elif subsystem == "hidraw":
+        u = _read_small(path / "device" / "uevent")
+        for line in u.splitlines():
+            if line.startswith("HID_NAME="):
+                return sanitize_text(line.split("=", 1)[1])
+
+    # Fallback: device driver or devtype
+    drv = ""
+    dev_u = _read_small(path / "device" / "uevent")
+    for line in dev_u.splitlines():
+        if line.startswith("DRIVER="):
+            drv = line.split("=", 1)[1]
+            break
+    dtype = uevent.get("DEVTYPE", "")
+    if drv and dtype:
+        return sanitize_text(f"{drv} ({dtype})")
+    return sanitize_text(drv or dtype)
+
+
+def enumerate_devices(slashsys: Path = DEFAULT_SYS, slashdev: Path = DEFAULT_DEV) -> list[Device]:
+    devices: list[Device] = []
+    for kind, ifmt in (("block", stat.S_IFBLK), ("char", stat.S_IFCHR)):
+        devdir = slashsys / "dev" / kind
+        if not devdir.is_dir():
+            continue
+        try:
+            entries = list(devdir.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if ":" not in entry.name:
+                continue
+            try:
+                maj_s, min_s = entry.name.split(":", 1)
+                major, minor = int(maj_s), int(min_s)
+            except ValueError:
+                continue
+            try:
+                resolved = entry.resolve(strict=True)
+                uevent_text = (resolved / "uevent").read_text(errors="replace")
+                subsys_link = (resolved / "subsystem").resolve(strict=True)
+                subsystem = subsys_link.name
+            except OSError:
+                continue
+
+            uevent: dict[str, str] = {}
+            for line in uevent_text.splitlines():
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    uevent[k] = v
+            devname = uevent.get("DEVNAME", "").lstrip("/")
+            if not devname or any(p in ("", ".", "..") for p in devname.split("/")):
+                continue
+
+            try:
+                devpath = "/" + str(resolved.relative_to(slashsys))
+            except ValueError:
+                devpath = str(resolved)
+
+            node = slashdev / devname
+            dev_exists = False
+            dev_matches = False
+            dev_mode = "-"
+            dev_owner = "-"
+            try:
+                st = node.lstat()
+                dev_exists = True
+                dev_matches = (
+                    stat.S_IFMT(st.st_mode) == ifmt
+                    and st.st_rdev == os.makedev(major, minor)
+                )
+                dev_mode = parse_mode_str(st.st_mode)
+                dev_owner = owner_str(st.st_uid, st.st_gid)
+            except OSError:
+                pass
+
+            info = _extract_info(resolved, subsystem, uevent)
+            controller = _extract_controller(devpath, subsystem)
+            devices.append(
+                Device(
+                    kind=kind,
+                    major=major,
+                    minor=minor,
+                    devname=devname,
+                    subsystem=subsystem,
+                    devpath=devpath,
+                    syspath=resolved,
+                    uevent=uevent,
+                    info=info,
+                    controller=controller,
+                    dev_exists=dev_exists,
+                    dev_matches=dev_matches,
+                    dev_mode=dev_mode,
+                    dev_owner=dev_owner,
+                )
+            )
+
+    devices.sort(key=lambda d: (d.subsystem, _natural_key(d.devname)))
+    return devices
+
+
+def _natural_key(s: str) -> list[int | str]:
+    return [int(p) if p.isdigit() else p for p in re.split(r"([0-9]+)", s)]
+
+
+REGEX_HINT = re.compile(r"[\^$\[\]|*+?()]")
+
+
+def _fuzzy_token_score(needle: str, text: str) -> int:
+    """Fast tiered substring/subsequence scorer (0 = no match)."""
+    if not needle:
+        return 1
+    if not text:
+        return 0
+    if needle == text:
+        return 160
+    if text.startswith(needle):
+        return 125
+    pos = text.find(needle)
+    if pos != -1:
+        bonus = 18 if (pos == 0 or text[pos - 1] in "/-_ .:") else 0
+        return max(40, 95 + bonus - min(pos, 30))
+    # Ordered subsequence match using C-level str.find
+    idx = -1
+    first = -1
+    consec = 0
+    score = 32
+    for ch in needle:
+        nxt = text.find(ch, idx + 1)
+        if nxt == -1:
+            return 0
+        if first == -1:
+            first = nxt
+        if nxt == idx + 1:
+            consec += 1
+            score += 7
+        else:
+            consec = 0
+            if nxt == 0 or text[nxt - 1] in "/-_ .:":
+                score += 6
+        idx = nxt
+    span = idx - first + 1
+    if len(needle) >= 3 and span > max(len(needle) * 5, 32):
+        return 0
+    span_penalty = min(max(0, span - len(needle)), 26)
+    return max(1, score - span_penalty)
+
+
+def _score_text_tokens(tokens: list[str], primary: str, secondary: str = "") -> int:
+    if not tokens:
+        return 1
+    p_low = primary.lower()
+    s_low = secondary.lower()
+    total = 0
+    for tok in tokens:
+        t_low = tok.lower()
+        best = 0
+        rx_ok = False
+        if REGEX_HINT.search(tok):
+            try:
+                rx = re.compile(tok, re.IGNORECASE)
+                rx_ok = True
+                if rx.search(primary):
+                    best = 140
+                elif secondary and rx.search(secondary):
+                    best = 85
+            except re.error:
+                rx_ok = False
+        if not rx_ok:
+            sp = _fuzzy_token_score(t_low, p_low)
+            ss = _fuzzy_token_score(t_low, s_low) if s_low else 0
+            best = max(sp * 2 if sp else 0, ss)
+        if best <= 0:
+            return 0
+        total += best
+    return total
+
+
+def _score_device_query(dev: Device, raw_tokens: list[str]) -> int:
+    """Evaluate filter chips (@allow/@deny/@ovr/@dev/@absent/@blk/@chr/sub:X) + fuzzy tokens."""
+    text_tokens: list[str] = []
+    for tok in raw_tokens:
+        low = tok.lower()
+        if low in ("@allow", "+allow", "is:allow"):
+            if not dev.allowed:
+                return 0
+        elif low in ("@deny", "@block", "-block", "is:deny", "is:block"):
+            if dev.allowed:
+                return 0
+        elif low in ("@ovr", "@override", "is:ovr", "is:override"):
+            if dev.override_state == "inherit":
+                return 0
+        elif low in ("@dev", "@present", "is:dev", "is:present"):
+            if not dev.dev_exists:
+                return 0
+        elif low in ("@absent", "is:absent"):
+            if dev.dev_exists:
+                return 0
+        elif low in ("@blk", "@blockdev", "kind:block"):
+            if dev.kind != "block":
+                return 0
+        elif low in ("@chr", "@chardev", "kind:char"):
+            if dev.kind != "char":
+                return 0
+        elif low.startswith("sub:") and len(low) > 4:
+            if low[4:] not in dev.subsystem.lower():
+                return 0
+        else:
+            text_tokens.append(tok)
+
+    if not text_tokens:
+        return 1
+    secondary = f"{dev.subsystem} {dev.info} {dev.devpath} {dev.majmin}"
+    return _score_text_tokens(text_tokens, dev.devname, secondary)
+
+
+# ---------------------------------------------------------------------------
+# /etc/mdev.conf Policy Parser, Evaluator & Mutator
+# ---------------------------------------------------------------------------
+
+def classify_override_scope(env_specs: list[tuple[str, str]], name_pattern: str) -> str:
+    keys = [k for k, _ in env_specs]
+    if keys == ["SUBSYSTEM"] and name_pattern == ".*":
+        return "subsystem"
+    if keys == ["SUBSYSTEM", "DEVPATH"] and name_pattern == ".*":
+        return "path"
+    if keys == ["SUBSYSTEM"] and name_pattern.startswith("^") and name_pattern.endswith("$"):
+        return "device"
+    if keys == ["SUBSYSTEM", "DEVPATH"] and name_pattern.startswith("^") and name_pattern.endswith("$"):
+        return "device"
+    return "custom"
+
+
+def parse_rule_line(line: str, line_no: int, is_override: bool) -> Rule | None:
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#"):
+        return None
+    fields = stripped.split()
+    if len(fields) not in (3, 4):
+        return None
+    if len(fields) == 4 and fields[3] != "!":
+        return None
+    selector, owner, mode = fields[0], fields[1], fields[2]
+    if selector[0] in ("-", "@", "$"):
+        return None
+    if not VALID_OWNER.match(owner) or not VALID_MODE.match(mode):
+        return None
+
+    parts = selector.split(";")
+    env_specs: list[tuple[str, str]] = []
+    env_regexes: list[tuple[str, re.Pattern[str]]] = []
+    for part in parts[:-1]:
+        if "=" not in part:
+            return None
+        k, pat = part.split("=", 1)
+        if not VALID_ENV_KEY.match(k):
+            return None
+        try:
+            rx = re.compile(pat)
+        except re.error:
+            return None
+        env_specs.append((k, pat))
+        env_regexes.append((k, rx))
+
+    name_pat = parts[-1]
+    try:
+        name_rx = re.compile(name_pat)
+    except re.error:
+        return None
+
+    allow = len(fields) == 3
+    is_catchall = selector == ".*"
+    scope = classify_override_scope(env_specs, name_pat) if is_override else ""
+    return Rule(
+        line_no=line_no,
+        raw=stripped,
+        selector=selector,
+        env_specs=env_specs,
+        env_regexes=env_regexes,
+        name_pattern=name_pat,
+        name_regex=name_rx,
+        owner=owner,
+        mode=mode,
+        allow=allow,
+        is_override=is_override,
+        is_catchall=is_catchall,
+        enabled=True,
+        override_scope=scope,
+    )
+
+
+class PolicyDocument:
+    """In-memory editable representation of /etc/mdev.conf with undo/redo."""
+
+    def __init__(self, text: str, path: Path = DEFAULT_CONF):
+        self.path = path
+        self.saved_text = text
+        self.text = text
+        self.undo_stack: list[str] = []
+        self.redo_stack: list[str] = []
+        self.rules: list[Rule] = []
+        self._parse()
+
+    @classmethod
+    def load(cls, path: Path = DEFAULT_CONF) -> PolicyDocument:
+        if path.exists():
+            text = path.read_text(errors="replace")
+        else:
+            text = "# Managed by mdevd-ctl\n.* 0:0 600\n"
+        return cls(text, path)
+
+    @property
+    def dirty(self) -> bool:
+        return self.text != self.saved_text
+
+    @property
+    def default_allow(self) -> bool:
+        for r in reversed(self.rules):
+            if r.enabled and r.is_catchall:
+                return r.allow
+        return True
+
+    @property
+    def mode_name(self) -> str:
+        return "BLACKLIST" if self.default_allow else "WHITELIST"
+
+    def _parse(self) -> None:
+        rules: list[Rule] = []
+        in_override = False
+        for idx, line in enumerate(self.text.splitlines(), 1):
+            st = line.strip()
+            if st == OVERRIDE_START:
+                in_override = True
+                continue
+            if st == OVERRIDE_END:
+                in_override = False
+                continue
+            r = parse_rule_line(line, idx, in_override)
+            if r is not None:
+                rules.append(r)
+        # Only the final catch-all rule is treated as the catch-all default.
+        for r in rules[:-1]:
+            r.is_catchall = False
+        self.rules = rules
+
+    def _commit_text(self, new_text: str) -> bool:
+        if new_text == self.text:
+            return False
+        self.undo_stack.append(self.text)
+        if len(self.undo_stack) > 100:
+            self.undo_stack.pop(0)
+        self.redo_stack.clear()
+        self.text = new_text
+        self._parse()
+        return True
+
+    def undo(self) -> bool:
+        if not self.undo_stack:
+            return False
+        self.redo_stack.append(self.text)
+        self.text = self.undo_stack.pop()
+        self._parse()
+        return True
+
+    def redo(self) -> bool:
+        if not self.redo_stack:
+            return False
+        self.undo_stack.append(self.text)
+        self.text = self.redo_stack.pop()
+        self._parse()
+        return True
+
+    def evaluate(self, devices: list[Device]) -> None:
+        base_rules = [r for r in self.rules if not r.is_override]
+        override_rules = [r for r in self.rules if r.is_override]
+        exact_map: dict[tuple[str, str], Rule] = {}
+        for r in override_rules:
+            if r.override_scope == "device" and len(r.env_specs) == 1 and r.env_specs[0][0] == "SUBSYSTEM":
+                # Keep first exact override if present
+                exact_map[(r.env_specs[0][1], r.name_pattern)] = r
+
+        for dev in devices:
+            matched: Rule | None = None
+            for r in self.rules:
+                if r.matches(dev):
+                    matched = r
+                    break
+            base_matched: Rule | None = None
+            for r in base_rules:
+                if r.matches(dev):
+                    base_matched = r
+                    break
+
+            dev.matched_rule = matched
+            dev.allowed = matched.allow if matched else False
+            dev.base_rule = base_matched
+            dev.base_allowed = base_matched.allow if base_matched else False
+
+            if matched and matched.is_override:
+                dev.override_state = "allow" if matched.allow else "deny"
+            else:
+                dev.override_state = "inherit"
+
+            sub_pat = f"^{ere_escape(dev.subsystem)}$"
+            name_pat = f"^{ere_escape(dev.devname)}$"
+            dev.exact_override = exact_map.get((sub_pat, name_pat))
+
+    def _split_override_block(self) -> tuple[list[str], list[str], list[str]]:
+        """Return (header_comments_before_block, override_rule_lines, rest_lines)."""
+        lines = self.text.splitlines()
+        start_i = None
+        end_i = None
+        for i, line in enumerate(lines):
+            if line.strip() == OVERRIDE_START and start_i is None:
+                start_i = i
+            elif line.strip() == OVERRIDE_END and start_i is not None:
+                end_i = i
+                break
+
+        if start_i is not None and end_i is not None:
+            before = lines[:start_i]
+            ovr = [l for l in lines[start_i + 1:end_i] if l.strip() and not l.strip().startswith("#")]
+            after = lines[end_i + 1:]
+            return before, ovr, after
+
+        # Insert override block after leading header comment block
+        i = 0
+        while i < len(lines) and (lines[i].strip().startswith("#") or lines[i].strip() == ""):
+            i += 1
+        return lines[:i], [], lines[i:]
+
+    def _rebuild_with_overrides(self, before: list[str], ovr_lines: list[str], after: list[str]) -> str:
+        # Sort overrides by specificity: device -> path -> subsystem -> custom
+        rank = {"device": 0, "path": 1, "subsystem": 2, "custom": 3}
+
+        def sort_key(line: str) -> tuple[int, str]:
+            r = parse_rule_line(line, 0, True)
+            if r is None:
+                return (9, line)
+            return (rank.get(r.override_scope, 3), r.selector)
+
+        # Deduplicate by selector (keep last/newest)
+        dedup: dict[str, str] = {}
+        for line in ovr_lines:
+            st = line.strip()
+            if not st:
+                continue
+            sel = st.split()[0]
+            dedup[sel] = st
+
+        ordered = sorted(dedup.values(), key=sort_key)
+
+        out: list[str] = list(before)
+        while out and out[-1] == "":
+            out.pop()
+        if ordered:
+            if out:
+                out.append("")
+            out.append(OVERRIDE_START)
+            out.extend(ordered)
+            out.append(OVERRIDE_END)
+            if after and after[0] != "":
+                out.append("")
+        else:
+            if out and after and after[0] != "":
+                out.append("")
+
+        rest = list(after)
+        while not ordered and rest and rest[0] == "" and (not out or out[-1] == ""):
+            rest.pop(0)
+        out.extend(rest)
+        return "\n".join(out).rstrip("\n") + "\n"
+
+    @staticmethod
+    def device_selector(subsystem: str, devname: str) -> str:
+        return f"SUBSYSTEM=^{ere_escape(subsystem)}$;^{ere_escape(devname)}$"
+
+    @staticmethod
+    def subsystem_selector(subsystem: str) -> str:
+        return f"SUBSYSTEM=^{ere_escape(subsystem)}$;.*"
+
+    @staticmethod
+    def path_selector(subsystem: str, controller: str) -> str:
+        c = controller.rstrip("/")
+        return f"SUBSYSTEM=^{ere_escape(subsystem)}$;DEVPATH=^{ere_escape(c)}(/|$);.*"
+
+    @staticmethod
+    def format_override(selector: str, allow: bool) -> str:
+        return f"{selector} 0:0 600" if allow else f"{selector} 0:0 000 !"
+
+    def _eval_selector_without(self, dev: Device, drop_selector: str) -> bool:
+        for r in self.rules:
+            if r.is_override and r.selector == drop_selector:
+                continue
+            if r.matches(dev):
+                return r.allow
+        return False
+
+    def set_devices_policy(self, targets: list[Device], action: str) -> int:
+        """action: 'allow' | 'deny' | 'inherit' | 'toggle'. Returns count changed."""
+        if not targets:
+            return 0
+        before, ovr, after = self._split_override_block()
+        ovr_map: dict[str, str] = {l.split()[0]: l.strip() for l in ovr if l.strip()}
+        changed = 0
+
+        for dev in targets:
+            sel = self.device_selector(dev.subsystem, dev.devname)
+            want: str
+            if action == "toggle":
+                want = "deny" if dev.allowed else "allow"
+            else:
+                want = action
+
+            if want == "inherit":
+                if sel in ovr_map:
+                    del ovr_map[sel]
+                    changed += 1
+                continue
+
+            want_allow = want == "allow"
+            # Check what device gets without its own exact override
+            effective_without = self._eval_selector_without(dev, sel)
+            if effective_without == want_allow:
+                # No exact override needed; removing stale override restores desired state
+                if sel in ovr_map:
+                    del ovr_map[sel]
+                    changed += 1
+            else:
+                new_line = self.format_override(sel, want_allow)
+                if ovr_map.get(sel) != new_line:
+                    ovr_map[sel] = new_line
+                    changed += 1
+
+        if changed:
+            new_text = self._rebuild_with_overrides(before, list(ovr_map.values()), after)
+            self._commit_text(new_text)
+        return changed
+
+    def set_subsystem_policy(self, subsystem: str, action: str, clear_children: bool = True) -> bool:
+        """action: 'allow' | 'deny' | 'inherit'."""
+        before, ovr, after = self._split_override_block()
+        sub_prefix = f"SUBSYSTEM=^{ere_escape(subsystem)}$;"
+        sub_sel = self.subsystem_selector(subsystem)
+        new_ovr: list[str] = []
+        for line in ovr:
+            sel = line.split()[0]
+            if sel == sub_sel:
+                continue
+            if clear_children and sel.startswith(sub_prefix):
+                continue
+            new_ovr.append(line)
+
+        if action in ("allow", "deny"):
+            new_ovr.append(self.format_override(sub_sel, action == "allow"))
+
+        new_text = self._rebuild_with_overrides(before, new_ovr, after)
+        return self._commit_text(new_text)
+
+    def set_path_policy(self, subsystem: str, controller: str, action: str) -> bool:
+        before, ovr, after = self._split_override_block()
+        sel = self.path_selector(subsystem, controller)
+        new_ovr = [l for l in ovr if l.split()[0] != sel]
+        if action in ("allow", "deny"):
+            new_ovr.append(self.format_override(sel, action == "allow"))
+        new_text = self._rebuild_with_overrides(before, new_ovr, after)
+        return self._commit_text(new_text)
+
+    def clear_all_overrides(self) -> bool:
+        before, ovr, after = self._split_override_block()
+        if not ovr:
+            return False
+        new_text = self._rebuild_with_overrides(before, [], after)
+        return self._commit_text(new_text)
+
+    def set_default_mode(self, allow_default: bool) -> bool:
+        lines = self.text.splitlines()
+        for i in range(len(lines) - 1, -1, -1):
+            r = parse_rule_line(lines[i], i + 1, False)
+            if r is not None and r.is_catchall:
+                lines[i] = ".* 0:0 600" if allow_default else ".* 0:0 000 !"
+                return self._commit_text("\n".join(lines) + "\n")
+        # Append catch-all if somehow missing
+        lines.append(".* 0:0 600" if allow_default else ".* 0:0 000 !")
+        return self._commit_text("\n".join(lines) + "\n")
+
+    def toggle_rule_allow(self, rule_idx: int) -> bool:
+        if not (0 <= rule_idx < len(self.rules)):
+            return False
+        r = self.rules[rule_idx]
+        lines = self.text.splitlines()
+        li = r.line_no - 1
+        if not (0 <= li < len(lines)):
+            return False
+        new_allow = not r.allow
+        mode = "600" if (new_allow and r.mode == "000") else ("000" if not new_allow else r.mode)
+        lines[li] = f"{r.selector} {r.owner} {mode}" + ("" if new_allow else " !")
+        return self._commit_text("\n".join(lines) + "\n")
+
+    def delete_rule(self, rule_idx: int) -> bool:
+        if not (0 <= rule_idx < len(self.rules)):
+            return False
+        r = self.rules[rule_idx]
+        if r.is_catchall:
+            return False
+        lines = self.text.splitlines()
+        li = r.line_no - 1
+        if not (0 <= li < len(lines)):
+            return False
+        del lines[li]
+        # Clean empty override block if it was the last override
+        new_text = "\n".join(lines).rstrip("\n") + "\n"
+        tmp = PolicyDocument(new_text, self.path)
+        before, ovr, after = tmp._split_override_block()
+        if not ovr and OVERRIDE_START in new_text:
+            new_text = tmp._rebuild_with_overrides(before, [], after)
+        return self._commit_text(new_text)
+
+    def move_rule(self, rule_idx: int, delta: int) -> int | None:
+        """Swap rule with neighbor rule line in the same section (not past catchall)."""
+        target_idx = rule_idx + delta
+        if not (0 <= rule_idx < len(self.rules) and 0 <= target_idx < len(self.rules)):
+            return None
+        r1 = self.rules[rule_idx]
+        r2 = self.rules[target_idx]
+        if r1.is_catchall or r2.is_catchall or r1.is_override != r2.is_override:
+            return None
+        lines = self.text.splitlines()
+        i1, i2 = r1.line_no - 1, r2.line_no - 1
+        lines[i1], lines[i2] = lines[i2], lines[i1]
+        if self._commit_text("\n".join(lines) + "\n"):
+            return target_idx
+        return None
+
+    def unified_diff(self) -> list[str]:
+        return list(
+            difflib.unified_diff(
+                self.saved_text.splitlines(),
+                self.text.splitlines(),
+                fromfile=f"{self.path} (on disk)",
+                tofile=f"{self.path} (pending)",
+                lineterm="",
+            )
+        )
+
+
+# ---------------------------------------------------------------------------
+# Validation, Atomic Save, Reload & Targeted Replay
+# ---------------------------------------------------------------------------
+
+def validate_config_text(
+    text: str,
+    mdevd_bin: Path = DEFAULT_MDEVD,
+    allow_awk: Path = DEFAULT_ALLOW_AWK,
+) -> tuple[bool, str]:
+    fd, tmp_path = tempfile.mkstemp(prefix="mdev-conf-validate-", suffix=".conf")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        if mdevd_bin.exists():
+            cp = subprocess.run(
+                [str(mdevd_bin), "-N", "-f", tmp_path],
+                capture_output=True,
+                text=True,
+            )
+            if cp.returncode != 0:
+                msg = (cp.stderr or cp.stdout or f"mdevd -N exited {cp.returncode}").strip()
+                return False, f"mdevd syntax check failed: {msg}"
+        if allow_awk.exists() and shutil.which("gawk"):
+            cp = subprocess.run(
+                ["gawk", "-v", "validate=1", "-f", str(allow_awk), tmp_path],
+                capture_output=True,
+                text=True,
+            )
+            if cp.returncode != 0:
+                msg = (cp.stderr or cp.stdout or f"allow.awk exited {cp.returncode}").strip()
+                return False, f"allow.awk validation failed: {msg}"
+        return True, "ok"
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+
+
+def save_policy(
+    doc: PolicyDocument,
+    backup_dir: Path = DEFAULT_BACKUP_DIR,
+    mdevd_bin: Path = DEFAULT_MDEVD,
+    allow_awk: Path = DEFAULT_ALLOW_AWK,
+) -> tuple[bool, str]:
+    ok, err = validate_config_text(doc.text, mdevd_bin=mdevd_bin, allow_awk=allow_awk)
+    if not ok:
+        return False, err
+
+    # Backup previous file (keep latest 20)
+    backup_note = ""
+    if doc.path.exists():
+        try:
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            ts = time.strftime("%Y%m%d-%H%M%S")
+            bpath = backup_dir / f"mdev.conf.{ts}"
+            shutil.copy2(doc.path, bpath)
+            backups = sorted(backup_dir.glob("mdev.conf.*"))
+            for old in backups[:-20]:
+                try:
+                    old.unlink()
+                except OSError:
+                    pass
+            backup_note = f" (backup: {bpath.name})"
+        except OSError:
+            pass
+
+    # Atomic replace in same directory
+    doc.path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".mdev.conf.", dir=str(doc.path.parent))
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(doc.text)
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, doc.path)
+    except OSError as e:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        return False, f"write failed: {e}"
+
+    doc.saved_text = doc.text
+    return True, f"Saved {doc.path}{backup_note}"
+
+
+def _is_mountpoint(path: Path) -> bool:
+    try:
+        return path.is_mount()
+    except OSError:
+        return False
+
+
+def _unlink_blocked_nodes(devices: list[Device], slashdev: Path = DEFAULT_DEV) -> tuple[int, list[str]]:
+    removed = 0
+    skipped: list[str] = []
+    for dev in devices:
+        if dev.devname in PROTECTED_CORE_NODES:
+            skipped.append(f"{dev.devname} (protected)")
+            continue
+        node = slashdev / dev.devname
+        try:
+            st = node.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            skipped.append(f"{dev.devname} ({e})")
+            continue
+        ifmt = stat.S_IFBLK if dev.kind == "block" else stat.S_IFCHR
+        if stat.S_IFMT(st.st_mode) != ifmt or st.st_rdev != os.makedev(dev.major, dev.minor):
+            skipped.append(f"{dev.devname} (rdev mismatch)")
+            continue
+        if _is_mountpoint(node):
+            skipped.append(f"{dev.devname} (mountpoint)")
+            continue
+        try:
+            node.unlink()
+            removed += 1
+            # Remove empty parent dirs inside /dev
+            parent = node.parent
+            while parent != slashdev and parent.is_relative_to(slashdev):
+                try:
+                    parent.rmdir()
+                except OSError:
+                    break
+                parent = parent.parent
+        except OSError as e:
+            skipped.append(f"{dev.devname} ({e})")
+    return removed, skipped
+
+
+def _trigger_devices_uevent(devices: list[Device], wait_ack: bool = True, timeout: float = 20.0) -> tuple[int, int]:
+    """Trigger `change <uuid>` for specific sysfs devices in a child with private mount ns."""
+    if not devices:
+        return 0, 0
+    payload = [
+        {"uevent": str(d.syspath / "uevent"), "record": f"/run/udev/data/{d.dev_id}", "entry": f"/sys/dev/{d.kind}/{d.majmin}", "wait": wait_ack}
+        for d in devices
+    ]
+    helper = r"""
+import json, os, subprocess, sys, time, uuid
+from pathlib import Path
+
+items = json.loads(sys.stdin.read())
+wait_ack = sys.argv[1] == "1"
+timeout = float(sys.argv[2])
+
+def write_uevent(file_path, message):
+    readonly = os.statvfs(file_path).f_flag & os.ST_RDONLY
+    if readonly:
+        subprocess.run(['/usr/bin/mount', '--bind', str(file_path), str(file_path)], check=True)
+    try:
+        if readonly:
+            subprocess.run(['/usr/bin/mount', '-o', 'remount,bind,rw', str(file_path)], check=True)
+        with file_path.open('wb', buffering=0) as out:
+            if out.write(message) != len(message):
+                raise OSError('incomplete write')
+    finally:
+        if readonly:
+            subprocess.run(['/usr/bin/umount', str(file_path)], check=True)
+
+try:
+    os.unshare(os.CLONE_NEWNS)
+    subprocess.run(['/usr/bin/mount', '--make-rprivate', '/'], check=True)
+except Exception:
+    pass
+
+pending = {}
+sent = 0
+for item in items:
+    uf = Path(item['uevent'])
+    ev = str(uuid.uuid4())
+    msg = f'change {ev}\n'.encode('ascii')
+    try:
+        write_uevent(uf, msg)
+        sent += 1
+    except OSError:
+        continue
+    if wait_ack:
+        pending[Path(item['record'])] = (ev, Path(item['entry']))
+
+acked = 0
+deadline = time.monotonic() + timeout
+while pending:
+    for rec, (ev, entry) in list(pending.items()):
+        try:
+            lines = rec.read_text().splitlines()
+        except OSError:
+            lines = []
+        if f'E:MDEVD_POLICY_UUID={ev}' in lines or f'E:SYNTH_UUID={ev}' in lines:
+            acked += 1
+            del pending[rec]
+        elif not entry.exists():
+            del pending[rec]
+    if pending and time.monotonic() >= deadline:
+        break
+    if pending:
+        time.sleep(0.05)
+
+print(json.dumps({"sent": sent, "acked": acked}))
+"""
+    cp = subprocess.run(
+        [sys.executable, "-c", helper, "1" if wait_ack else "0", str(timeout)],
+        input=json.dumps(payload),
+        capture_output=True,
+        text=True,
+    )
+    if cp.returncode != 0:
+        return 0, 0
+    try:
+        data = json.loads(cp.stdout.strip().splitlines()[-1])
+        return int(data.get("sent", 0)), int(data.get("acked", 0))
+    except Exception:
+        return 0, 0
+
+
+def apply_policy(
+    doc: PolicyDocument,
+    devices: list[Device],
+    full_replay: bool = False,
+    cleanup_blocked: bool = True,
+    slashdev: Path = DEFAULT_DEV,
+    trigger_bin: Path = DEFAULT_TRIGGER,
+) -> tuple[bool, str]:
+    # Snapshot previous on-disk decisions
+    old_doc = PolicyDocument(doc.saved_text, doc.path)
+    old_states: dict[tuple[str, str], bool] = {}
+    for d in devices:
+        old_allow = False
+        for r in old_doc.rules:
+            if r.matches(d):
+                old_allow = r.allow
+                break
+        old_states[d.key] = old_allow
+
+    ok, msg = save_policy(doc)
+    if not ok:
+        return False, msg
+
+    doc.evaluate(devices)
+    newly_allowed = [d for d in devices if d.allowed and not old_states.get(d.key, False)]
+    newly_blocked = [d for d in devices if not d.allowed and old_states.get(d.key, True)]
+
+    notes: list[str] = []
+
+    # Reload mdevd + systemd-udevd
+    if shutil.which("systemctl"):
+        cp = subprocess.run(["systemctl", "is-active", "--quiet", "mdevd.service"])
+        if cp.returncode == 0:
+            if full_replay:
+                r = subprocess.run(["systemctl", "restart", "mdevd.service"], capture_output=True, text=True)
+                if r.returncode != 0:
+                    return False, f"systemctl restart mdevd.service failed: {r.stderr.strip()}"
+                notes.append("mdevd restarted")
+            else:
+                r = subprocess.run(["systemctl", "reload", "mdevd.service"], capture_output=True, text=True)
+                if r.returncode != 0:
+                    r = subprocess.run(["systemctl", "kill", "-s", "HUP", "mdevd.service"], capture_output=True, text=True)
+                if r.returncode != 0:
+                    return False, f"mdevd reload failed: {r.stderr.strip()}"
+                notes.append("mdevd reloaded")
+        else:
+            notes.append("mdevd inactive")
+
+    if shutil.which("udevadm"):
+        subprocess.run(["udevadm", "control", "--reload"], capture_output=True, text=True)
+
+    # Clean up newly blocked device nodes + clear stale symlinks via udev change event
+    if cleanup_blocked and newly_blocked:
+        removed, skipped = _unlink_blocked_nodes(newly_blocked, slashdev=slashdev)
+        if removed:
+            notes.append(f"unlinked {removed} blocked node(s)")
+        if skipped:
+            notes.append(f"kept {len(skipped)}")
+        # Emit change on newly blocked devices so udev strips old symlinks (SYMLINK:="")
+        if len(newly_blocked) <= 80:
+            _trigger_devices_uevent(newly_blocked, wait_ack=False, timeout=5.0)
+
+    # Replay newly allowed devices (or full trigger)
+    if full_replay or len(newly_allowed) > 80:
+        if trigger_bin.exists():
+            tr = subprocess.run([str(trigger_bin)], capture_output=True, text=True)
+            if tr.returncode != 0:
+                return False, f"trigger failed: {(tr.stderr or tr.stdout).strip()}"
+            out_line = (tr.stdout.strip().splitlines() or ["replay ok"])[-1]
+            notes.append(out_line)
+    elif newly_allowed:
+        sent, acked = _trigger_devices_uevent(newly_allowed, wait_ack=True, timeout=20.0)
+        notes.append(f"replayed {acked}/{sent} newly allowed")
+    elif not newly_blocked:
+        notes.append("no device state changes")
+
+    return True, "Applied: " + ", ".join(notes)
+
+
+# ---------------------------------------------------------------------------
+# LazyVim-Style Curses TUI
+# ---------------------------------------------------------------------------
+
+class Theme:
+    """TokyoNight-inspired color pairs with graceful 16-color fallback."""
+
+    NORMAL = 1
+    MUTED = 2
+    BORDER = 3
+    BORDER_ACTIVE = 4
+    ACCENT = 5
+    ALLOW = 6
+    DENY = 7
+    OVR_ALLOW = 8
+    OVR_DENY = 9
+    WARN = 10
+    SEL_BG = 11
+    VISUAL_BG = 12
+    PILL_NORMAL = 13
+    PILL_VISUAL = 14
+    PILL_SEARCH = 15
+    PILL_COMMAND = 16
+    PILL_RULES = 17
+    STATUS_BG = 18
+    TAB_ACTIVE = 19
+    TAB_INACTIVE = 20
+    DIFF_ADD = 21
+    DIFF_DEL = 22
+    DIFF_HUNK = 23
+
+    @classmethod
+    def init(cls) -> None:
+        curses.start_color()
+        try:
+            curses.use_default_colors()
+            bg = -1
+        except curses.error:
+            bg = curses.COLOR_BLACK
+
+        if curses.COLORS >= 256:
+            # TokyoNight Night palette approximations in xterm-256color
+            curses.init_pair(cls.NORMAL, 252, bg)
+            curses.init_pair(cls.MUTED, 243, bg)
+            curses.init_pair(cls.BORDER, 239, bg)
+            curses.init_pair(cls.BORDER_ACTIVE, 111, bg)
+            curses.init_pair(cls.ACCENT, 111, bg)
+            curses.init_pair(cls.ALLOW, 149, bg)
+            curses.init_pair(cls.DENY, 210, bg)
+            curses.init_pair(cls.OVR_ALLOW, 117, bg)
+            curses.init_pair(cls.OVR_DENY, 176, bg)
+            curses.init_pair(cls.WARN, 179, bg)
+            curses.init_pair(cls.SEL_BG, 255, 237)
+            curses.init_pair(cls.VISUAL_BG, 255, 60)
+            curses.init_pair(cls.PILL_NORMAL, 234, 111)
+            curses.init_pair(cls.PILL_VISUAL, 234, 176)
+            curses.init_pair(cls.PILL_SEARCH, 234, 179)
+            curses.init_pair(cls.PILL_COMMAND, 234, 149)
+            curses.init_pair(cls.PILL_RULES, 234, 117)
+            curses.init_pair(cls.STATUS_BG, 250, 235)
+            curses.init_pair(cls.TAB_ACTIVE, 234, 111)
+            curses.init_pair(cls.TAB_INACTIVE, 246, 235)
+            curses.init_pair(cls.DIFF_ADD, 149, bg)
+            curses.init_pair(cls.DIFF_DEL, 210, bg)
+            curses.init_pair(cls.DIFF_HUNK, 117, bg)
+        else:
+            curses.init_pair(cls.NORMAL, curses.COLOR_WHITE, bg)
+            curses.init_pair(cls.MUTED, curses.COLOR_WHITE, bg)
+            curses.init_pair(cls.BORDER, curses.COLOR_WHITE, bg)
+            curses.init_pair(cls.BORDER_ACTIVE, curses.COLOR_BLUE, bg)
+            curses.init_pair(cls.ACCENT, curses.COLOR_CYAN, bg)
+            curses.init_pair(cls.ALLOW, curses.COLOR_GREEN, bg)
+            curses.init_pair(cls.DENY, curses.COLOR_RED, bg)
+            curses.init_pair(cls.OVR_ALLOW, curses.COLOR_CYAN, bg)
+            curses.init_pair(cls.OVR_DENY, curses.COLOR_MAGENTA, bg)
+            curses.init_pair(cls.WARN, curses.COLOR_YELLOW, bg)
+            curses.init_pair(cls.SEL_BG, curses.COLOR_BLACK, curses.COLOR_WHITE)
+            curses.init_pair(cls.VISUAL_BG, curses.COLOR_BLACK, curses.COLOR_MAGENTA)
+            curses.init_pair(cls.PILL_NORMAL, curses.COLOR_BLACK, curses.COLOR_BLUE)
+            curses.init_pair(cls.PILL_VISUAL, curses.COLOR_BLACK, curses.COLOR_MAGENTA)
+            curses.init_pair(cls.PILL_SEARCH, curses.COLOR_BLACK, curses.COLOR_YELLOW)
+            curses.init_pair(cls.PILL_COMMAND, curses.COLOR_BLACK, curses.COLOR_GREEN)
+            curses.init_pair(cls.PILL_RULES, curses.COLOR_BLACK, curses.COLOR_CYAN)
+            curses.init_pair(cls.STATUS_BG, curses.COLOR_WHITE, curses.COLOR_BLACK)
+            curses.init_pair(cls.TAB_ACTIVE, curses.COLOR_BLACK, curses.COLOR_CYAN)
+            curses.init_pair(cls.TAB_INACTIVE, curses.COLOR_WHITE, curses.COLOR_BLACK)
+            curses.init_pair(cls.DIFF_ADD, curses.COLOR_GREEN, bg)
+            curses.init_pair(cls.DIFF_DEL, curses.COLOR_RED, bg)
+            curses.init_pair(cls.DIFF_HUNK, curses.COLOR_CYAN, bg)
+
+
+def safe_addnstr(win: curses.window, y: int, x: int, text: str, max_w: int, attr: int = 0) -> None:
+    if max_w <= 0:
+        return
+    h, w = win.getmaxyx()
+    if y < 0 or y >= h or x >= w:
+        return
+    if x < 0:
+        text = text[-x:]
+        x = 0
+    avail = min(max_w, w - x)
+    if y == h - 1 and x + avail >= w:
+        avail = max(0, w - x - 1)
+    if avail <= 0:
+        return
+    s = sanitize_text(text)
+    if len(s) > avail:
+        s = s[: max(0, avail - 1)] + ("…" if avail >= 2 else "")
+    try:
+        win.addnstr(y, x, s, avail, attr)
+    except curses.error:
+        pass
+
+
+def draw_box(win: curses.window, y: int, x: int, h: int, w: int, title: str, active: bool) -> None:
+    if h < 2 or w < 4:
+        return
+    attr = curses.color_pair(Theme.BORDER_ACTIVE if active else Theme.BORDER)
+    if active:
+        attr |= curses.A_BOLD
+    top = "╭" + "─" * (w - 2) + "╮"
+    bot = "╰" + "─" * (w - 2) + "╯"
+    safe_addnstr(win, y, x, top, w, attr)
+    safe_addnstr(win, y + h - 1, x, bot, w, attr)
+    for row in range(y + 1, y + h - 1):
+        safe_addnstr(win, row, x, "│", 1, attr)
+        safe_addnstr(win, row, x + w - 1, "│", 1, attr)
+    if title:
+        t = f" {title} "
+        t_attr = curses.color_pair(Theme.ACCENT if active else Theme.MUTED)
+        if active:
+            t_attr |= curses.A_BOLD
+        safe_addnstr(win, y, x + 2, t, w - 4, t_attr)
+
+
+class LazyMdevdTUI:
+    TABS = ("All", "Allow", "Deny", "Overrides", "Rules")
+
+    def __init__(self, doc: PolicyDocument, slashsys: Path = DEFAULT_SYS, slashdev: Path = DEFAULT_DEV):
+        self.doc = doc
+        self.slashsys = slashsys
+        self.slashdev = slashdev
+        self.devices: list[Device] = []
+        self.subsystems: list[tuple[str, int, int]] = []  # (name, allowed, total)
+        self.filtered: list[Device] = []
+        self.rule_counts: dict[int, int] = {}
+
+        # UI state
+        self.tab = 0  # 0..4
+        self.focus = "devices"  # "subsystems" | "devices"
+        self.show_sidebar = True
+        self.show_inspector = True
+        self.sort_mode = "name"  # "name" | "status" | "subsystem" | "majmin"
+        self.sub_idx = 0
+        self.sub_scroll = 0
+        self.dev_idx = 0
+        self.dev_scroll = 0
+        self.rule_idx = 0
+        self.rule_scroll = 0
+        self.selected_rule_filter: int | None = None
+
+        # Modes: NORMAL, VISUAL, SEARCH, PICKER, COMMAND, WHICHKEY, HELP, DIFF, CONFIRM
+        self.mode = "NORMAL"
+        self.visual_anchor: int | None = None
+        self.marked: set[tuple[str, str]] = set()
+        self.search_query = ""
+        self.search_buf = ""
+        self.cmd_buf = ""
+        self.pending_g = False
+
+        # Telescope-style floating Search List (PICKER) state
+        self.picker_scope = "devices"  # "devices" | "subsystems" | "rules"
+        self.picker_query = ""
+        self.picker_items: list[object] = []
+        self.picker_idx = 0
+        self.picker_scroll = 0
+        self.picker_marked: set[tuple[str, str]] = set()
+
+        # Overlay state
+        self.overlay_lines: list[tuple[str, int]] = []
+        self.overlay_title = ""
+        self.overlay_scroll = 0
+        self.confirm_prompt = ""
+        self.confirm_action: str = ""
+
+        # Status toast
+        self.message = "Ready · Press <Space> for leader menu or ? for help"
+        self.message_attr = Theme.MUTED
+        self.running = True
+        self._udev_cache: dict[str, tuple[list[str], dict[str, str]]] = {}
+
+        self.rescan()
+
+    def set_msg(self, msg: str, color: int = Theme.ACCENT) -> None:
+        self.message = msg
+        self.message_attr = color
+
+    def rescan(self) -> None:
+        self._udev_cache.clear()
+        self.devices = enumerate_devices(self.slashsys, self.slashdev)
+        self.recompute()
+
+    def recompute(self) -> None:
+        self.doc.evaluate(self.devices)
+
+        # Count devices matched per rule line_no
+        rcounts: dict[int, int] = {}
+        sub_stats: dict[str, list[int]] = {}
+        total_allow = 0
+        for d in self.devices:
+            if d.allowed:
+                total_allow += 1
+            st = sub_stats.setdefault(d.subsystem, [0, 0])
+            st[1] += 1
+            if d.allowed:
+                st[0] += 1
+            if d.matched_rule is not None:
+                rcounts[d.matched_rule.line_no] = rcounts.get(d.matched_rule.line_no, 0) + 1
+        self.rule_counts = rcounts
+
+        subs = [("All", total_allow, len(self.devices))]
+        for name in sorted(sub_stats.keys()):
+            al, tot = sub_stats[name]
+            subs.append((name, al, tot))
+        self.subsystems = subs
+        self.sub_idx = max(0, min(self.sub_idx, len(self.subsystems) - 1))
+
+        # Apply filters
+        active_sub = self.subsystems[self.sub_idx][0] if self.subsystems else "All"
+        q = (self.search_buf if self.mode == "SEARCH" else self.search_query).strip()
+        q_tokens = q.split() if q else []
+
+        out: list[Device] = []
+        for d in self.devices:
+            if active_sub != "All" and d.subsystem != active_sub:
+                continue
+            if self.tab == 1 and not d.allowed:
+                continue
+            if self.tab == 2 and d.allowed:
+                continue
+            if self.tab == 3 and d.override_state == "inherit":
+                continue
+            if self.selected_rule_filter is not None:
+                if d.matched_rule is None or d.matched_rule.line_no != self.selected_rule_filter:
+                    continue
+            if q_tokens and _score_device_query(d, q_tokens) <= 0:
+                continue
+            out.append(d)
+
+        if self.sort_mode == "status":
+            out.sort(key=lambda d: (0 if d.override_state != "inherit" else 1, 0 if d.allowed else 1, d.subsystem, _natural_key(d.devname)))
+        elif self.sort_mode == "subsystem":
+            out.sort(key=lambda d: (d.subsystem, _natural_key(d.devname)))
+        elif self.sort_mode == "majmin":
+            out.sort(key=lambda d: (d.kind, d.major, d.minor))
+        else:
+            out.sort(key=lambda d: (_natural_key(d.devname), d.subsystem))
+
+        self.filtered = out
+        self.dev_idx = max(0, min(self.dev_idx, max(0, len(self.filtered) - 1)))
+        self.rule_idx = max(0, min(self.rule_idx, max(0, len(self.doc.rules) - 1)))
+
+    def current_device(self) -> Device | None:
+        if 0 <= self.dev_idx < len(self.filtered):
+            return self.filtered[self.dev_idx]
+        return None
+
+    def selected_devices(self) -> list[Device]:
+        if self.mode == "VISUAL" and self.visual_anchor is not None and self.filtered:
+            lo = min(self.visual_anchor, self.dev_idx)
+            hi = max(self.visual_anchor, self.dev_idx)
+            return self.filtered[lo:hi + 1]
+        if self.marked:
+            return [d for d in self.devices if d.key in self.marked]
+        d = self.current_device()
+        return [d] if d is not None else []
+
+    def _run_apply_targets(self, action: str) -> None:
+        if self.focus == "subsystems" and self.tab != 4:
+            sub = self.subsystems[self.sub_idx][0]
+            if sub == "All":
+                self.set_msg("Select a specific subsystem (or <Space>m to switch default mode)", Theme.WARN)
+                return
+            if action == "toggle":
+                _, al, tot = self.subsystems[self.sub_idx]
+                action = "deny" if al > tot // 2 else "allow"
+            if self.doc.set_subsystem_policy(sub, action):
+                self.recompute()
+                self.set_msg(f"Subsystem '{sub}' -> {action.upper()} (unsaved; <Space>a to apply)", Theme.ALLOW if action == "allow" else Theme.DENY)
+            else:
+                self.set_msg(f"Subsystem '{sub}' unchanged", Theme.MUTED)
+            return
+
+        targets = self.selected_devices()
+        if not targets:
+            self.set_msg("No device selected", Theme.WARN)
+            return
+        n = self.doc.set_devices_policy(targets, action)
+        was_visual = self.mode == "VISUAL"
+        if was_visual:
+            self.mode = "NORMAL"
+            self.visual_anchor = None
+        if self.marked:
+            self.marked.clear()
+        self.recompute()
+        if n:
+            label = targets[0].devname if len(targets) == 1 else f"{len(targets)} devices"
+            self.set_msg(f"{label} -> {action.upper()} ({n} change{'s' if n != 1 else ''}; w save / <Space>a apply)", Theme.ALLOW if action == "allow" else (Theme.DENY if action == "deny" else Theme.ACCENT))
+        else:
+            self.set_msg("Already in requested state", Theme.MUTED)
+
+    def _open_diff(self) -> None:
+        diff = self.doc.unified_diff()
+        lines: list[tuple[str, int]] = []
+        if not diff:
+            lines.append(("No unsaved changes to /etc/mdev.conf.", Theme.MUTED))
+            lines.append(("", Theme.NORMAL))
+            lines.append(("Press Esc/q to close, or 'a' to reload & apply current file.", Theme.ACCENT))
+        else:
+            for l in diff:
+                if l.startswith("+++") or l.startswith("---"):
+                    lines.append((l, Theme.ACCENT))
+                elif l.startswith("@@"):
+                    lines.append((l, Theme.DIFF_HUNK))
+                elif l.startswith("+"):
+                    lines.append((l, Theme.DIFF_ADD))
+                elif l.startswith("-"):
+                    lines.append((l, Theme.DIFF_DEL))
+                else:
+                    lines.append((l, Theme.NORMAL))
+        self.overlay_title = f"Diff Preview: {self.doc.path}  (w: save  a: save & apply  j/k: scroll  q/Esc: close)"
+        self.overlay_lines = lines
+        self.overlay_scroll = 0
+        self.mode = "DIFF"
+
+    def _open_help(self) -> None:
+        help_rows = [
+            ("Navigation (LazyVim / Vim)", Theme.ACCENT),
+            ("  j / k / ↑ / ↓      Move cursor down / up", Theme.NORMAL),
+            ("  g g / G            Jump to top / bottom", Theme.NORMAL),
+            ("  Ctrl-d / Ctrl-u    Half-page down / up", Theme.NORMAL),
+            ("  h / l / Tab        Switch focus: Subsystems ↔ Devices", Theme.NORMAL),
+            ("  1..5               Tabs: 1:All  2:Allow  3:Deny  4:Overrides  5:Rules", Theme.NORMAL),
+            ("  f / Ctrl-p         Open Telescope Search List (all devices/subsystems/rules)", Theme.NORMAL),
+            ("  /  then Enter      Inline regex/text filter (Ctrl-f promotes to Search List)", Theme.NORMAL),
+            ("  s                  Cycle sort (name / status / subsystem / maj:min)", Theme.NORMAL),
+            ("", Theme.NORMAL),
+            ("Search List (Telescope Picker: f / Ctrl-p / <Space><Space> / <Space>f)", Theme.ACCENT),
+            ("  Type to fuzzy-search; chips: @allow @deny @ovr @dev @absent @blk @chr sub:X", Theme.NORMAL),
+            ("  Ctrl-n / Ctrl-p    Move selection down / up (or ↑ / ↓ / Ctrl-d / Ctrl-u)", Theme.NORMAL),
+            ("  Tab                Cycle scope: Devices → Subsystems → Rules", Theme.NORMAL),
+            ("  Enter              Jump to highlighted item in main view", Theme.NORMAL),
+            ("  Ctrl-a / Ctrl-b    Allow (whitelist) / Block (blacklist) directly in picker", Theme.NORMAL),
+            ("  Ctrl-t / Ctrl-r    Toggle allow↔block / Clear manual override in picker", Theme.NORMAL),
+            ("  Shift-Tab / Ctrl-e Multi-mark item / Mark all matched devices for batch action", Theme.NORMAL),
+            ("  Ctrl-f             Send search filter to main Devices view", Theme.NORMAL),
+            ("  Ctrl-w / Ctrl-l    Delete word / Clear search query", Theme.NORMAL),
+            ("", Theme.NORMAL),
+            ("Whitelist / Blacklist Control", Theme.ACCENT),
+            ("  a                  Allow (whitelist) device / visual selection / subsystem", Theme.NORMAL),
+            ("  b  or  x           Block (blacklist) device / visual selection / subsystem", Theme.NORMAL),
+            ("  t  or  Enter       Toggle allow ↔ block", Theme.NORMAL),
+            ("  c  or  Backspace   Clear manual override (inherit base rule)", Theme.NORMAL),
+            ("  V                  Visual line-range multi-select", Theme.NORMAL),
+            ("  m                  Mark / unmark individual devices for batch action", Theme.NORMAL),
+            ("  u  /  Ctrl-r       Undo / Redo policy edits", Theme.NORMAL),
+            ("", Theme.NORMAL),
+            ("Leader Commands (<Space> opens Which-Key)", Theme.ACCENT),
+            ("  <Space><Space> / f Open Search List (fuzzy finder across all devices)", Theme.NORMAL),
+            ("  <Space> a          Save & Apply live (reload mdevd/udevd + replay)", Theme.NORMAL),
+            ("  <Space> w          Validate & Write /etc/mdev.conf only", Theme.NORMAL),
+            ("  <Space> d          Unified Diff preview", Theme.NORMAL),
+            ("  <Space> m          Toggle default mode (Blacklist ↔ Whitelist)", Theme.NORMAL),
+            ("  <Space> p / P      Block / Allow entire controller DEVPATH prefix", Theme.NORMAL),
+            ("  <Space> s / S      Block / Allow entire subsystem of current device", Theme.NORMAL),
+            ("  <Space> c          Clear ALL manual overrides", Theme.NORMAL),
+            ("  <Space> r / R      Rescan sysfs / Full udev trigger replay", Theme.NORMAL),
+            ("  <Space> e / i      Toggle Subsystems sidebar / Inspector pane", Theme.NORMAL),
+            ("  :                  Command line (:w :wq :q :q! :apply :replay :mode ...)", Theme.NORMAL),
+        ]
+        self.overlay_title = "Keybindings & Help  (j/k: scroll  q/Esc: close)"
+        self.overlay_lines = help_rows
+        self.overlay_scroll = 0
+        self.mode = "HELP"
+
+    def _do_save(self) -> None:
+        ok, msg = save_policy(self.doc)
+        self.set_msg(msg, Theme.ALLOW if ok else Theme.DENY)
+
+    def _do_apply(self, full_replay: bool = False) -> None:
+        self.set_msg("Validating, saving, reloading mdevd/udevd & replaying...", Theme.WARN)
+        # Force draw status before blocking subprocess
+        if hasattr(self, "stdscr"):
+            self.draw(self.stdscr)
+            self.stdscr.refresh()
+        ok, msg = apply_policy(self.doc, self.devices, full_replay=full_replay, slashdev=self.slashdev)
+        self.rescan()
+        self.set_msg(msg, Theme.ALLOW if ok else Theme.DENY)
+
+    def _exec_command(self, raw: str) -> None:
+        cmd = raw.strip()
+        if not cmd:
+            return
+        parts = cmd.split()
+        verb = parts[0].lower()
+        args = parts[1:]
+        if verb in ("q", "quit"):
+            if self.doc.dirty:
+                self.confirm_prompt = "Unsaved changes exist. Save & Apply (a), Save (w), Discard & Quit (y), Cancel (n)?"
+                self.confirm_action = "quit"
+                self.mode = "CONFIRM"
+            else:
+                self.running = False
+        elif verb in ("q!", "quit!"):
+            self.running = False
+        elif verb in ("w", "write"):
+            self._do_save()
+        elif verb in ("wq", "x"):
+            ok, msg = save_policy(self.doc)
+            if ok:
+                self.running = False
+            else:
+                self.set_msg(msg, Theme.DENY)
+        elif verb in ("apply", "wa"):
+            self._do_apply(full_replay=False)
+        elif verb in ("replay", "full"):
+            self._do_apply(full_replay=True)
+        elif verb == "rescan":
+            self.rescan()
+            self.set_msg(f"Rescanned {len(self.devices)} sysfs devices", Theme.ACCENT)
+        elif verb == "diff":
+            self._open_diff()
+        elif verb in ("find", "search", "picker"):
+            self._open_picker("devices", " ".join(args))
+        elif verb == "help":
+            self._open_help()
+        elif verb == "mode":
+            if args and args[0].lower() in ("blacklist", "allow"):
+                self.doc.set_default_mode(True)
+                self.recompute()
+                self.set_msg("Mode set to BLACKLIST (default allow)", Theme.ALLOW)
+            elif args and args[0].lower() in ("whitelist", "deny"):
+                self.doc.set_default_mode(False)
+                self.recompute()
+                self.set_msg("Mode set to WHITELIST (default deny)", Theme.WARN)
+            else:
+                self.set_msg("Usage: :mode blacklist|whitelist", Theme.WARN)
+        elif verb in ("allow", "deny", "clear") and args:
+            pat = args[0]
+            matches = [d for d in self.devices if d.devname == pat or d.devnode == pat or d.subsystem == pat]
+            if not matches:
+                self.set_msg(f"No matching device/subsystem: {pat}", Theme.WARN)
+            else:
+                act = "inherit" if verb == "clear" else verb
+                n = self.doc.set_devices_policy(matches, act)
+                self.recompute()
+                self.set_msg(f"{verb.upper()} {len(matches)} match(es) ({n} change(s))", Theme.ACCENT)
+        else:
+            self.set_msg(f"Unknown command: :{cmd}", Theme.DENY)
+
+    # ------------------------------------------------------------------
+    # Rendering
+    # ------------------------------------------------------------------
+
+    def draw(self, stdscr: curses.window) -> None:
+        self.stdscr = stdscr
+        stdscr.erase()
+        h, w = stdscr.getmaxyx()
+        if h < 12 or w < 52:
+            safe_addnstr(stdscr, 0, 0, f"Terminal too small ({w}x{h}); need >= 52x12", w, curses.color_pair(Theme.DENY))
+            return
+
+        self._draw_topbar(stdscr, w)
+        body_y = 1
+        body_h = h - 3  # reserve topbar (1) + statusline (1) + cmdline (1)
+        self._draw_body(stdscr, body_y, body_h, w)
+        self._draw_statusline(stdscr, h - 2, w)
+        self._draw_cmdline(stdscr, h - 1, w)
+
+        if self.mode == "PICKER":
+            self._draw_picker(stdscr, h, w)
+        elif self.mode == "WHICHKEY":
+            self._draw_whichkey(stdscr, h, w)
+        elif self.mode in ("HELP", "DIFF"):
+            self._draw_overlay(stdscr, h, w)
+        elif self.mode == "CONFIRM":
+            self._draw_confirm(stdscr, h, w)
+
+    def _draw_topbar(self, win: curses.window, w: int) -> None:
+        bg = curses.color_pair(Theme.STATUS_BG)
+        safe_addnstr(win, 0, 0, " " * w, w, bg)
+        x = 0
+        brand = " ◈ mdevd-ctl "
+        safe_addnstr(win, 0, x, brand, w - x, curses.color_pair(Theme.PILL_NORMAL) | curses.A_BOLD)
+        x += len(brand) + 1
+
+        allow_n = sum(1 for d in self.devices if d.allowed)
+        deny_n = len(self.devices) - allow_n
+        ovr_n = sum(1 for d in self.devices if d.override_state != "inherit")
+        counts = [len(self.devices), allow_n, deny_n, ovr_n, len(self.doc.rules)]
+
+        for idx, name in enumerate(self.TABS):
+            label = f" [{idx + 1}] {name} ({counts[idx]}) "
+            attr = curses.color_pair(Theme.TAB_ACTIVE if self.tab == idx else Theme.TAB_INACTIVE)
+            if self.tab == idx:
+                attr |= curses.A_BOLD
+            safe_addnstr(win, 0, x, label, w - x, attr)
+            x += len(label) + 1
+
+        # Right-aligned mode pill
+        mode_txt = f" {self.doc.mode_name} ({'default allow' if self.doc.default_allow else 'default deny'}) "
+        if x + len(mode_txt) + 1 < w:
+            m_attr = curses.color_pair(Theme.ALLOW if self.doc.default_allow else Theme.WARN) | curses.A_BOLD
+            safe_addnstr(win, 0, w - len(mode_txt) - 1, mode_txt, len(mode_txt), m_attr)
+
+    def _draw_body(self, win: curses.window, y: int, h: int, w: int) -> None:
+        if self.tab == 4:
+            self._draw_rules_pane(win, y, 0, h, w)
+            return
+
+        show_sub = self.show_sidebar and w >= 84
+        show_ins = self.show_inspector and w >= 112
+        bottom_ins = self.show_inspector and not show_ins and h >= 20
+
+        sub_w = min(26, max(20, w // 5)) if show_sub else 0
+        ins_w = min(44, max(34, w // 3)) if show_ins else 0
+        dev_x = sub_w
+        dev_w = w - sub_w - ins_w
+        ins_h = 9 if bottom_ins else 0
+        dev_h = h - ins_h
+
+        if show_sub:
+            self._draw_subsystems(win, y, 0, h, sub_w)
+        self._draw_devices(win, y, dev_x, dev_h, dev_w)
+        if show_ins:
+            self._draw_inspector(win, y, dev_x + dev_w, h, ins_w)
+        elif bottom_ins:
+            self._draw_inspector(win, y + dev_h, dev_x, ins_h, dev_w)
+
+    def _draw_subsystems(self, win: curses.window, y: int, x: int, h: int, w: int) -> None:
+        active = self.focus == "subsystems"
+        draw_box(win, y, x, h, w, f"Subsystems ({len(self.subsystems) - 1})", active)
+        inner_h = h - 2
+        if inner_h <= 0:
+            return
+        if self.sub_idx < self.sub_scroll:
+            self.sub_scroll = self.sub_idx
+        elif self.sub_idx >= self.sub_scroll + inner_h:
+            self.sub_scroll = self.sub_idx - inner_h + 1
+
+        for row in range(inner_h):
+            idx = self.sub_scroll + row
+            if idx >= len(self.subsystems):
+                break
+            name, al, tot = self.subsystems[idx]
+            is_cur = idx == self.sub_idx
+            count_s = f"{al}/{tot}"
+            icon = "★" if name == "All" else ("●" if al == tot else ("○" if al == 0 else "◐"))
+            name_w = max(4, w - 4 - len(count_s) - 2)
+            line = f"{icon} {name[:name_w]:<{name_w}} {count_s}"
+            if is_cur:
+                attr = curses.color_pair(Theme.SEL_BG if active else Theme.ACCENT) | curses.A_BOLD
+            elif al == 0:
+                attr = curses.color_pair(Theme.DENY)
+            elif al == tot:
+                attr = curses.color_pair(Theme.ALLOW)
+            else:
+                attr = curses.color_pair(Theme.WARN)
+            safe_addnstr(win, y + 1 + row, x + 1, line.ljust(w - 2), w - 2, attr)
+
+    def _draw_devices(self, win: curses.window, y: int, x: int, h: int, w: int) -> None:
+        active = self.focus == "devices"
+        sub_name = self.subsystems[self.sub_idx][0] if self.subsystems else "All"
+        title = f"Devices · {sub_name} ({len(self.filtered)})"
+        if self.selected_rule_filter is not None:
+            title += f" · rule L{self.selected_rule_filter}"
+        if self.search_query or (self.mode == "SEARCH" and self.search_buf):
+            q = self.search_buf if self.mode == "SEARCH" else self.search_query
+            title += f" · /{q}/"
+        if self.marked:
+            title += f" · {len(self.marked)} marked"
+        draw_box(win, y, x, h, w, title, active)
+
+        inner_w = w - 2
+        inner_h = h - 3  # 1 header row + 2 borders
+        if inner_h <= 0 or inner_w < 20:
+            return
+
+        # Column widths
+        dev_col = min(24, max(14, inner_w // 3))
+        sub_col = 13
+        mm_col = 7
+        hdr = f"  {'POLICY':<8} {'N'} {'DEVNAME':<{dev_col}} {'SUBSYSTEM':<{sub_col}} {'MAJ:MIN':<{mm_col}} INFO"
+        safe_addnstr(win, y + 1, x + 1, hdr, inner_w, curses.color_pair(Theme.MUTED) | curses.A_BOLD)
+
+        if not self.filtered:
+            safe_addnstr(win, y + 3, x + 3, "No devices match current filter.", inner_w - 4, curses.color_pair(Theme.MUTED))
+            return
+
+        if self.dev_idx < self.dev_scroll:
+            self.dev_scroll = self.dev_idx
+        elif self.dev_idx >= self.dev_scroll + inner_h:
+            self.dev_scroll = self.dev_idx - inner_h + 1
+
+        vis_lo = vis_hi = -1
+        if self.mode == "VISUAL" and self.visual_anchor is not None:
+            vis_lo = min(self.visual_anchor, self.dev_idx)
+            vis_hi = max(self.visual_anchor, self.dev_idx)
+
+        for row in range(inner_h):
+            idx = self.dev_scroll + row
+            if idx >= len(self.filtered):
+                break
+            d = self.filtered[idx]
+            ry = y + 2 + row
+            is_cur = idx == self.dev_idx
+            in_vis = vis_lo <= idx <= vis_hi
+            is_marked = d.key in self.marked
+
+            if in_vis:
+                row_attr = curses.color_pair(Theme.VISUAL_BG) | curses.A_BOLD
+            elif is_cur and active:
+                row_attr = curses.color_pair(Theme.SEL_BG) | curses.A_BOLD
+            else:
+                row_attr = curses.color_pair(Theme.NORMAL)
+
+            # Clear row background
+            safe_addnstr(win, ry, x + 1, " " * inner_w, inner_w, row_attr)
+
+            mark_ch = "*" if is_marked else ("▸" if is_cur else " ")
+            if d.override_state == "allow":
+                badge, b_color = "✓ +WHITE", Theme.OVR_ALLOW
+            elif d.override_state == "deny":
+                badge, b_color = "✗ -BLACK", Theme.OVR_DENY
+            elif d.allowed:
+                badge, b_color = "✓ ALLOW ", Theme.ALLOW
+            else:
+                badge, b_color = "✗ DENY  ", Theme.DENY
+
+            # Node presence dot: ● exists in /dev, ○ absent
+            node_ch = "●" if d.dev_exists else "○"
+            # Warn color if /dev state diverges from policy (needs apply or pre-mounted)
+            node_mismatch = (d.allowed and not d.dev_exists) or (not d.allowed and d.dev_exists)
+            n_color = Theme.WARN if node_mismatch else (Theme.ALLOW if d.dev_exists else Theme.MUTED)
+
+            cx = x + 1
+            safe_addnstr(win, ry, cx, f"{mark_ch} ", 2, row_attr if (is_cur or in_vis) else curses.color_pair(Theme.WARN if is_marked else Theme.MUTED))
+            cx += 2
+            b_attr = row_attr if (is_cur or in_vis) else (curses.color_pair(b_color) | (curses.A_BOLD if d.override_state != "inherit" else 0))
+            safe_addnstr(win, ry, cx, badge, 8, b_attr)
+            cx += 9
+            n_attr = row_attr if (is_cur or in_vis) else curses.color_pair(n_color)
+            safe_addnstr(win, ry, cx, node_ch, 1, n_attr)
+            cx += 2
+
+            info_txt = d.info or d.devpath
+            rest = f"{d.devname[:dev_col]:<{dev_col}} {d.subsystem[:sub_col]:<{sub_col}} {d.majmin:<{mm_col}} {info_txt}"
+            safe_addnstr(win, ry, cx, rest, inner_w - (cx - (x + 1)), row_attr)
+
+    def _draw_inspector(self, win: curses.window, y: int, x: int, h: int, w: int) -> None:
+        draw_box(win, y, x, h, w, "Inspector", False)
+        inner_w = w - 2
+        inner_h = h - 2
+        if inner_h <= 0 or inner_w < 12:
+            return
+        d = self.current_device()
+        if d is None:
+            safe_addnstr(win, y + 1, x + 2, "No device selected", inner_w - 2, curses.color_pair(Theme.MUTED))
+            return
+
+        if d.dev_id not in self._udev_cache:
+            self._udev_cache[d.dev_id] = d.read_udev_info()
+        symlinks, uprops = self._udev_cache[d.dev_id]
+
+        policy_txt = "ALLOW" if d.allowed else "DENY"
+        if d.override_state != "inherit":
+            policy_txt += f" (override; base={'ALLOW' if d.base_allowed else 'DENY'})"
+        else:
+            policy_txt += " (base rule)"
+
+        rule_txt = f"L{d.matched_rule.line_no} [{d.matched_rule.scope_label()}]: {d.matched_rule.raw}" if d.matched_rule else "none"
+        node_txt = f"{d.dev_mode} {d.dev_owner}" + (" (rdev OK)" if d.dev_matches else " (mismatch!)") if d.dev_exists else "absent in /dev"
+
+        rows: list[tuple[str, str, int]] = [
+            ("Device", f"{d.devnode} ({d.kind} {d.majmin})", Theme.ACCENT),
+            ("Policy", policy_txt, Theme.ALLOW if d.allowed else Theme.DENY),
+            ("Subsys", d.subsystem, Theme.NORMAL),
+            ("Node", node_txt, Theme.ALLOW if (d.dev_exists and d.dev_matches) else Theme.WARN),
+            ("Rule", rule_txt, Theme.OVR_ALLOW if (d.matched_rule and d.matched_rule.is_override) else Theme.MUTED),
+            ("Path", d.devpath, Theme.NORMAL),
+            ("Ctrl", d.controller, Theme.MUTED),
+        ]
+        if d.info:
+            rows.append(("Info", d.info, Theme.NORMAL))
+        if symlinks:
+            rows.append(("Links", ", ".join(symlinks[:4]) + (f" (+{len(symlinks)-4})" if len(symlinks) > 4 else ""), Theme.ACCENT))
+        udev_labels = (
+            ("MDEVD_ALLOWED", "Udev"),
+            ("MDEVD_BLOCKED", "Blocked"),
+            ("MDEVD_SYNC", "Sync"),
+            ("ID_V4L_PRODUCT", "Product"),
+            ("ID_MODEL", "Model"),
+            ("ID_FS_TYPE", "FSType"),
+            ("ID_FS_LABEL", "FSLabel"),
+        )
+        for k, short_lbl in udev_labels:
+            if k in uprops:
+                rows.append((short_lbl, uprops[k], Theme.MUTED))
+
+        r_y = y + 1
+        for label, val, color in rows:
+            if r_y >= y + h - 1:
+                break
+            lbl = f"{label:<7}"
+            safe_addnstr(win, r_y, x + 1, lbl, 8, curses.color_pair(Theme.MUTED) | curses.A_BOLD)
+            # Wrap long values across up to 2 lines if space permits
+            vw = inner_w - 8
+            if vw > 4:
+                safe_addnstr(win, r_y, x + 9, val[:vw], vw, curses.color_pair(color))
+                r_y += 1
+                if len(val) > vw and r_y < y + h - 1 and label in ("Rule", "Path", "Links"):
+                    safe_addnstr(win, r_y, x + 9, val[vw:vw * 2], vw, curses.color_pair(color))
+                    r_y += 1
+            else:
+                r_y += 1
+
+    def _draw_rules_pane(self, win: curses.window, y: int, x: int, h: int, w: int) -> None:
+        title = f"Rules in {self.doc.path} ({len(self.doc.rules)}) · t:toggle  d:delete  J/K:move  f:show matches"
+        draw_box(win, y, x, h, w, title, True)
+        inner_w = w - 2
+        inner_h = h - 3
+        if inner_h <= 0:
+            return
+        hdr = f"  {'LINE':<5} {'SCOPE':<12} {'ACT':<6} {'HITS':>5}  RULE"
+        safe_addnstr(win, y + 1, x + 1, hdr, inner_w, curses.color_pair(Theme.MUTED) | curses.A_BOLD)
+
+        if self.rule_idx < self.rule_scroll:
+            self.rule_scroll = self.rule_idx
+        elif self.rule_idx >= self.rule_scroll + inner_h:
+            self.rule_scroll = self.rule_idx - inner_h + 1
+
+        for row in range(inner_h):
+            idx = self.rule_scroll + row
+            if idx >= len(self.doc.rules):
+                break
+            r = self.doc.rules[idx]
+            ry = y + 2 + row
+            is_cur = idx == self.rule_idx
+            hits = self.rule_counts.get(r.line_no, 0)
+            act = "ALLOW" if r.allow else "DENY "
+            base_attr = curses.color_pair(Theme.SEL_BG) | curses.A_BOLD if is_cur else curses.color_pair(Theme.NORMAL)
+            safe_addnstr(win, ry, x + 1, " " * inner_w, inner_w, base_attr)
+            prefix = f"{'▸' if is_cur else ' '} L{r.line_no:<4} {r.scope_label():<12} "
+            safe_addnstr(win, ry, x + 1, prefix, len(prefix), base_attr)
+            act_attr = base_attr if is_cur else curses.color_pair(Theme.ALLOW if r.allow else Theme.DENY)
+            safe_addnstr(win, ry, x + 1 + len(prefix), act, 6, act_attr)
+            tail = f" {hits:>5}  {r.raw}"
+            safe_addnstr(win, ry, x + 1 + len(prefix) + 6, tail, inner_w - len(prefix) - 6, base_attr)
+
+    def _draw_statusline(self, win: curses.window, y: int, w: int) -> None:
+        bg = curses.color_pair(Theme.STATUS_BG)
+        safe_addnstr(win, y, 0, " " * w, w, bg)
+        mode_map = {
+            "NORMAL": (" NORMAL ", Theme.PILL_NORMAL),
+            "VISUAL": (" VISUAL ", Theme.PILL_VISUAL),
+            "SEARCH": (" SEARCH ", Theme.PILL_SEARCH),
+            "PICKER": (" PICKER ", Theme.PILL_SEARCH),
+            "COMMAND": (" COMMAND ", Theme.PILL_COMMAND),
+            "WHICHKEY": (" LEADER ", Theme.PILL_VISUAL),
+            "DIFF": (" DIFF ", Theme.PILL_RULES),
+            "HELP": (" HELP ", Theme.PILL_RULES),
+            "CONFIRM": (" CONFIRM ", Theme.PILL_SEARCH),
+        }
+        if self.tab == 4 and self.mode == "NORMAL":
+            pill, p_col = " RULES ", Theme.PILL_RULES
+        else:
+            pill, p_col = mode_map.get(self.mode, (f" {self.mode} ", Theme.PILL_NORMAL))
+
+        x = 0
+        safe_addnstr(win, y, x, pill, w, curses.color_pair(p_col) | curses.A_BOLD)
+        x += len(pill) + 1
+
+        dirty_s = "[+MODIFIED] " if self.doc.dirty else "[saved] "
+        d_attr = curses.color_pair(Theme.WARN if self.doc.dirty else Theme.ALLOW) | curses.A_BOLD
+        safe_addnstr(win, y, x, dirty_s, w - x, d_attr)
+        x += len(dirty_s)
+
+        info_s = f"sort:{self.sort_mode} · {self.doc.path}"
+        safe_addnstr(win, y, x, info_s, w - x, bg)
+
+        if self.tab == 4:
+            pos_s = f" {self.rule_idx + 1 if self.doc.rules else 0}/{len(self.doc.rules)} rules "
+        else:
+            pos_s = f" {self.dev_idx + 1 if self.filtered else 0}/{len(self.filtered)} devs "
+        hints = "Space:leader  f:search-list  a:allow  b:block  t:toggle  /:filter  ?:help "
+        right = hints + pos_s if w - x > len(hints) + len(pos_s) + 4 else pos_s
+        safe_addnstr(win, y, max(x + 1, w - len(right) - 1), right, len(right), bg)
+
+    def _draw_cmdline(self, win: curses.window, y: int, w: int) -> None:
+        if self.mode == "SEARCH":
+            safe_addnstr(win, y, 0, f"/{self.search_buf}█", w, curses.color_pair(Theme.WARN) | curses.A_BOLD)
+        elif self.mode == "COMMAND":
+            safe_addnstr(win, y, 0, f":{self.cmd_buf}█", w, curses.color_pair(Theme.ALLOW) | curses.A_BOLD)
+        else:
+            safe_addnstr(win, y, 0, f" {self.message}", w, curses.color_pair(self.message_attr))
+
+    def _draw_whichkey(self, win: curses.window, h: int, w: int) -> None:
+        items = [
+            ("Spc/f", "Search List (fuzzy find all devices / subsystems / rules)", Theme.WARN),
+            ("a", "Apply & Reload live (save + mdevd/udevd + replay)", Theme.ALLOW),
+            ("w", "Write /etc/mdev.conf (validate + atomic save)", Theme.ACCENT),
+            ("d", "Diff preview of pending changes", Theme.ACCENT),
+            ("m", f"Switch default mode (now: {self.doc.mode_name})", Theme.WARN),
+            ("p / P", "Block / Allow device's controller DEVPATH prefix", Theme.OVR_DENY),
+            ("s / S", "Block / Allow device's entire subsystem", Theme.OVR_DENY),
+            ("c", "Clear ALL manual overrides", Theme.DENY),
+            ("r / R", "Rescan sysfs / Full udev trigger replay", Theme.NORMAL),
+            ("e / i", "Toggle Subsystems sidebar / Inspector pane", Theme.NORMAL),
+            ("1..5", "Jump to tab (All / Allow / Deny / Overrides / Rules)", Theme.NORMAL),
+            ("q", "Quit mdevd-ctl", Theme.MUTED),
+        ]
+        box_w = min(w - 4, 62)
+        box_h = min(h - 4, len(items) + 2)
+        bx = max(2, (w - box_w) // 2)
+        by = max(2, h - box_h - 2)
+        for row in range(by, by + box_h):
+            safe_addnstr(win, row, bx, " " * box_w, box_w, curses.color_pair(Theme.NORMAL))
+        draw_box(win, by, bx, box_h, box_w, "Which-Key · <Space> Leader (Esc cancel)", True)
+        for i, (k, desc, col) in enumerate(items[: box_h - 2]):
+            ry = by + 1 + i
+            safe_addnstr(win, ry, bx + 2, f"{k:<6}", 7, curses.color_pair(Theme.WARN) | curses.A_BOLD)
+            safe_addnstr(win, ry, bx + 9, "➜ ", 2, curses.color_pair(Theme.MUTED))
+            safe_addnstr(win, ry, bx + 11, desc, box_w - 13, curses.color_pair(col))
+
+    def _draw_overlay(self, win: curses.window, h: int, w: int) -> None:
+        box_w = min(w - 4, 98)
+        box_h = min(h - 4, max(12, h - 6))
+        bx = max(2, (w - box_w) // 2)
+        by = max(2, (h - box_h) // 2)
+        for row in range(by, by + box_h):
+            safe_addnstr(win, row, bx, " " * box_w, box_w, curses.color_pair(Theme.NORMAL))
+        draw_box(win, by, bx, box_h, box_w, self.overlay_title, True)
+        inner_h = box_h - 2
+        max_scroll = max(0, len(self.overlay_lines) - inner_h)
+        self.overlay_scroll = max(0, min(self.overlay_scroll, max_scroll))
+        for i in range(inner_h):
+            idx = self.overlay_scroll + i
+            if idx >= len(self.overlay_lines):
+                break
+            txt, col = self.overlay_lines[idx]
+            safe_addnstr(win, by + 1 + i, bx + 2, txt, box_w - 4, curses.color_pair(col))
+
+    def _draw_confirm(self, win: curses.window, h: int, w: int) -> None:
+        box_w = min(w - 4, max(48, len(self.confirm_prompt) + 6))
+        box_h = 5
+        bx = max(2, (w - box_w) // 2)
+        by = max(2, (h - box_h) // 2)
+        for row in range(by, by + box_h):
+            safe_addnstr(win, row, bx, " " * box_w, box_w, curses.color_pair(Theme.NORMAL))
+        draw_box(win, by, bx, box_h, box_w, "Confirm", True)
+        safe_addnstr(win, by + 2, bx + 3, self.confirm_prompt, box_w - 6, curses.color_pair(Theme.WARN) | curses.A_BOLD)
+
+    # ------------------------------------------------------------------
+    # Telescope-Style Search List (PICKER)
+    # ------------------------------------------------------------------
+
+    def _open_picker(self, scope: str = "devices", initial: str = "") -> None:
+        self.picker_scope = scope
+        self.picker_query = initial
+        self.picker_idx = 0
+        self.picker_scroll = 0
+        self.picker_marked.clear()
+        self.mode = "PICKER"
+        self._recompute_picker()
+
+    def _recompute_picker(self) -> None:
+        tokens = self.picker_query.strip().split()
+        items: list[object] = []
+
+        if self.picker_scope == "devices":
+            scored_d: list[tuple[int, Device]] = []
+            for d in self.devices:
+                sc = _score_device_query(d, tokens)
+                if sc > 0:
+                    scored_d.append((sc, d))
+            if tokens:
+                scored_d.sort(key=lambda pair: (-pair[0], _natural_key(pair[1].devname), pair[1].subsystem))
+            else:
+                scored_d.sort(key=lambda pair: (_natural_key(pair[1].devname), pair[1].subsystem))
+            items = [d for _, d in scored_d]
+        elif self.picker_scope == "subsystems":
+            scored_s: list[tuple[int, tuple[str, int, int]]] = []
+            for entry in self.subsystems[1:]:
+                name, al, tot = entry
+                sc = _score_text_tokens(tokens, name, f"{al}/{tot}")
+                if sc > 0:
+                    scored_s.append((sc, entry))
+            if tokens:
+                scored_s.sort(key=lambda pair: (-pair[0], pair[1][0]))
+            else:
+                scored_s.sort(key=lambda pair: pair[1][0])
+            items = [e for _, e in scored_s]
+        else:  # rules
+            scored_r: list[tuple[int, Rule]] = []
+            for r in self.doc.rules:
+                act = "allow" if r.allow else "deny"
+                sc = _score_text_tokens(tokens, r.raw, f"L{r.line_no} {r.scope_label()} {act}")
+                if sc > 0:
+                    scored_r.append((sc, r))
+            if tokens:
+                scored_r.sort(key=lambda pair: (-pair[0], pair[1].line_no))
+            else:
+                scored_r.sort(key=lambda pair: pair[1].line_no)
+            items = [r for _, r in scored_r]
+
+        self.picker_items = items
+        if not items:
+            self.picker_idx = 0
+            self.picker_scroll = 0
+        else:
+            self.picker_idx = max(0, min(self.picker_idx, len(items) - 1))
+
+    def _picker_total_count(self) -> int:
+        if self.picker_scope == "devices":
+            return len(self.devices)
+        if self.picker_scope == "subsystems":
+            return max(0, len(self.subsystems) - 1)
+        return len(self.doc.rules)
+
+    def _draw_picker(self, win: curses.window, h: int, w: int) -> None:
+        box_w = min(w - 2, max(50, min(116, int(w * 0.92))))
+        box_h = min(h - 2, max(10, min(36, int(h * 0.86))))
+        bx = max(1, (w - box_w) // 2)
+        by = max(1, (h - box_h) // 2)
+
+        for row in range(by, by + box_h):
+            safe_addnstr(win, row, bx, " " * box_w, box_w, curses.color_pair(Theme.NORMAL))
+
+        scope_title = self.picker_scope.capitalize()
+        cnt_s = f"{len(self.picker_items)}/{self._picker_total_count()}"
+        title = f"Search List · {scope_title} ({cnt_s})"
+        if self.picker_scope == "devices" and self.picker_marked:
+            title += f" · {len(self.picker_marked)} marked"
+        draw_box(win, by, bx, box_h, box_w, title, True)
+
+        b_attr = curses.color_pair(Theme.BORDER_ACTIVE) | curses.A_BOLD
+        inner_w = box_w - 2
+
+        # Prompt row (by + 1)
+        prompt_y = by + 1
+        safe_addnstr(win, prompt_y, bx + 2, "❯ ", 2, curses.color_pair(Theme.WARN) | curses.A_BOLD)
+
+        scopes = (("devices", "Devices"), ("subsystems", "Subsystems"), ("rules", "Rules"))
+        scope_bar_w = sum(len(lbl) + 3 for _, lbl in scopes)
+        show_scope_pills = inner_w >= scope_bar_w + 18
+        prompt_max = max(6, inner_w - 3 - (scope_bar_w + 2 if show_scope_pills else 0))
+
+        q_disp = self.picker_query
+        if len(q_disp) >= prompt_max:
+            q_disp = "…" + q_disp[-(prompt_max - 2):]
+        if q_disp:
+            safe_addnstr(win, prompt_y, bx + 4, f"{q_disp}█", prompt_max, curses.color_pair(Theme.NORMAL) | curses.A_BOLD)
+        else:
+            safe_addnstr(win, prompt_y, bx + 4, "█", 1, curses.color_pair(Theme.WARN) | curses.A_BOLD)
+            hint_ph = "fuzzy search (chips: @allow @deny @ovr @dev sub:X)" if self.picker_scope == "devices" else f"fuzzy search {self.picker_scope}..."
+            safe_addnstr(win, prompt_y, bx + 6, hint_ph, max(0, prompt_max - 2), curses.color_pair(Theme.MUTED))
+
+        if show_scope_pills:
+            sx = bx + box_w - 2 - scope_bar_w
+            for sc_key, sc_lbl in scopes:
+                active_sc = sc_key == self.picker_scope
+                pill = f" {sc_lbl} "
+                p_attr = curses.color_pair(Theme.TAB_ACTIVE if active_sc else Theme.TAB_INACTIVE)
+                if active_sc:
+                    p_attr |= curses.A_BOLD
+                safe_addnstr(win, prompt_y, sx, pill, len(pill), p_attr)
+                sx += len(pill) + 1
+
+        # Layout split between results list and preview pane
+        show_preview = box_w >= 78 and box_h >= 12
+        list_w = int((box_w - 3) * 0.56) if show_preview else inner_w
+        prev_x = bx + 1 + list_w + 1
+        prev_w = box_w - 3 - list_w
+
+        # Horizontal divider below prompt (by + 2)
+        div_y = by + 2
+        if show_preview:
+            div_line = "├" + "─" * list_w + "┬" + "─" * prev_w + "┤"
+        else:
+            div_line = "├" + "─" * inner_w + "┤"
+        safe_addnstr(win, div_y, bx, div_line, box_w, b_attr)
+
+        # Body rows: by + 3 .. by + box_h - 3 (footer keyhint occupies by + box_h - 2)
+        body_y = by + 3
+        footer_y = by + box_h - 2
+        body_h = footer_y - body_y
+
+        if show_preview:
+            for r in range(body_h):
+                safe_addnstr(win, body_y + r, bx + 1 + list_w, "│", 1, curses.color_pair(Theme.BORDER))
+
+        if body_h > 0:
+            if not self.picker_items:
+                safe_addnstr(win, body_y + 1, bx + 3, "No matching results.", list_w - 4, curses.color_pair(Theme.MUTED))
+            else:
+                if self.picker_idx < self.picker_scroll:
+                    self.picker_scroll = self.picker_idx
+                elif self.picker_idx >= self.picker_scroll + body_h:
+                    self.picker_scroll = self.picker_idx - body_h + 1
+
+                for r in range(body_h):
+                    idx = self.picker_scroll + r
+                    if idx >= len(self.picker_items):
+                        break
+                    ry = body_y + r
+                    is_cur = idx == self.picker_idx
+                    item = self.picker_items[idx]
+                    self._draw_picker_row(win, ry, bx + 1, list_w, item, is_cur)
+
+            if show_preview and self.picker_items and 0 <= self.picker_idx < len(self.picker_items):
+                self._draw_picker_preview(win, body_y, prev_x, body_h, prev_w, self.picker_items[self.picker_idx])
+
+        # Footer divider & hints
+        if self.picker_scope == "devices":
+            foot = "Enter:jump  ^a:allow  ^b:block  ^t:toggle  ^r:reset  S-Tab:mark  ^e:all  Tab:scope  ^f:filter  Esc:close"
+        elif self.picker_scope == "subsystems":
+            foot = "Enter:open subsystem  ^a:allow  ^b:block  ^t:toggle  ^r:reset  Tab:scope  Esc:close"
+        else:
+            foot = "Enter:show matched devices  ^t:toggle allow/deny  Tab:scope  Esc:close"
+        safe_addnstr(win, footer_y, bx + 1, (" " + foot).ljust(inner_w), inner_w, curses.color_pair(Theme.STATUS_BG))
+
+    def _draw_picker_row(self, win: curses.window, ry: int, x: int, w: int, item: object, is_cur: bool) -> None:
+        row_attr = curses.color_pair(Theme.SEL_BG) | curses.A_BOLD if is_cur else curses.color_pair(Theme.NORMAL)
+        safe_addnstr(win, ry, x, " " * w, w, row_attr)
+
+        if self.picker_scope == "devices":
+            assert isinstance(item, Device)
+            d = item
+            is_marked = d.key in self.picker_marked
+            mark_ch = "*" if is_marked else ("▸" if is_cur else " ")
+            if d.override_state == "allow":
+                badge, b_col = "+WHITE", Theme.OVR_ALLOW
+            elif d.override_state == "deny":
+                badge, b_col = "-BLACK", Theme.OVR_DENY
+            elif d.allowed:
+                badge, b_col = "ALLOW ", Theme.ALLOW
+            else:
+                badge, b_col = "DENY  ", Theme.DENY
+
+            node_ch = "●" if d.dev_exists else "○"
+            node_mismatch = (d.allowed and not d.dev_exists) or (not d.allowed and d.dev_exists)
+            n_col = Theme.WARN if node_mismatch else (Theme.ALLOW if d.dev_exists else Theme.MUTED)
+
+            cx = x + 1
+            safe_addnstr(win, ry, cx, f"{mark_ch} ", 2, row_attr if is_cur else curses.color_pair(Theme.WARN if is_marked else Theme.MUTED))
+            cx += 2
+            safe_addnstr(win, ry, cx, badge, 6, row_attr if is_cur else (curses.color_pair(b_col) | (curses.A_BOLD if d.override_state != "inherit" else 0)))
+            cx += 7
+            safe_addnstr(win, ry, cx, node_ch, 1, row_attr if is_cur else curses.color_pair(n_col))
+            cx += 2
+            rem = max(0, x + w - cx - 1)
+            name_w = min(20, max(10, rem // 2))
+            sub_w = min(13, max(8, rem - name_w - 2))
+            tail = f"{d.devname[:name_w]:<{name_w}} {d.subsystem[:sub_w]}"
+            if rem > name_w + sub_w + 4 and d.info:
+                tail += f"  {d.info}"
+            safe_addnstr(win, ry, cx, tail, rem, row_attr)
+        elif self.picker_scope == "subsystems":
+            assert isinstance(item, tuple)
+            name, al, tot = item
+            icon = "●" if al == tot else ("○" if al == 0 else "◐")
+            col = Theme.ALLOW if al == tot else (Theme.DENY if al == 0 else Theme.WARN)
+            prefix = f"{'▸' if is_cur else ' '} {icon} "
+            safe_addnstr(win, ry, x + 1, prefix, len(prefix), row_attr if is_cur else curses.color_pair(col))
+            cnt = f"{al}/{tot} allowed"
+            nw = max(6, w - len(prefix) - len(cnt) - 3)
+            safe_addnstr(win, ry, x + 1 + len(prefix), f"{name[:nw]:<{nw}} {cnt}", w - len(prefix) - 2, row_attr)
+        else:
+            assert isinstance(item, Rule)
+            r = item
+            hits = self.rule_counts.get(r.line_no, 0)
+            act = "ALLOW" if r.allow else "DENY "
+            prefix = f"{'▸' if is_cur else ' '} L{r.line_no:<4} "
+            safe_addnstr(win, ry, x + 1, prefix, len(prefix), row_attr)
+            safe_addnstr(win, ry, x + 1 + len(prefix), act, 5, row_attr if is_cur else curses.color_pair(Theme.ALLOW if r.allow else Theme.DENY))
+            tail = f" ({hits:>3}) {r.raw}"
+            safe_addnstr(win, ry, x + 1 + len(prefix) + 5, tail, w - len(prefix) - 7, row_attr)
+
+    def _draw_picker_preview(self, win: curses.window, y: int, x: int, h: int, w: int, item: object) -> None:
+        if h <= 0 or w < 10:
+            return
+        rows: list[tuple[str, str, int]] = []
+        if self.picker_scope == "devices":
+            assert isinstance(item, Device)
+            d = item
+            if d.dev_id not in self._udev_cache:
+                self._udev_cache[d.dev_id] = d.read_udev_info()
+            symlinks, uprops = self._udev_cache[d.dev_id]
+            pol = "ALLOW" if d.allowed else "DENY"
+            if d.override_state != "inherit":
+                pol += f" (override; base={'ALLOW' if d.base_allowed else 'DENY'})"
+            else:
+                pol += " (base rule)"
+            rule_s = f"L{d.matched_rule.line_no} [{d.matched_rule.scope_label()}]: {d.matched_rule.raw}" if d.matched_rule else "none"
+            node_s = f"{d.dev_mode} {d.dev_owner}" if d.dev_exists else "absent in /dev"
+            rows = [
+                ("Device", f"{d.devnode} ({d.kind} {d.majmin})", Theme.ACCENT),
+                ("Policy", pol, Theme.ALLOW if d.allowed else Theme.DENY),
+                ("Subsys", d.subsystem, Theme.NORMAL),
+                ("Node", node_s, Theme.ALLOW if (d.dev_exists and d.dev_matches) else Theme.WARN),
+                ("Rule", rule_s, Theme.OVR_ALLOW if (d.matched_rule and d.matched_rule.is_override) else Theme.MUTED),
+                ("Path", d.devpath, Theme.NORMAL),
+                ("Ctrl", d.controller, Theme.MUTED),
+            ]
+            if d.info:
+                rows.append(("Info", d.info, Theme.NORMAL))
+            if symlinks:
+                rows.append(("Links", ", ".join(symlinks[:3]), Theme.ACCENT))
+            for k, lbl in (("ID_V4L_PRODUCT", "Product"), ("ID_MODEL", "Model"), ("ID_FS_TYPE", "FSType")):
+                if k in uprops:
+                    rows.append((lbl, uprops[k], Theme.MUTED))
+        elif self.picker_scope == "subsystems":
+            assert isinstance(item, tuple)
+            name, al, tot = item
+            sub_devs = [d for d in self.devices if d.subsystem == name]
+            rows = [
+                ("Subsys", name, Theme.ACCENT),
+                ("Policy", f"{al}/{tot} allowed ({tot - al} blocked)", Theme.ALLOW if al == tot else (Theme.DENY if al == 0 else Theme.WARN)),
+            ]
+            for d in sub_devs[: max(1, h - 3)]:
+                tag = "ALLOW" if d.allowed else "DENY "
+                rows.append((tag, f"{d.devname} ({d.majmin}) {d.info}".strip(), Theme.ALLOW if d.allowed else Theme.DENY))
+        else:
+            assert isinstance(item, Rule)
+            r = item
+            hits = [d for d in self.devices if d.matched_rule is not None and d.matched_rule.line_no == r.line_no]
+            rows = [
+                ("Line", f"L{r.line_no} [{r.scope_label()}]", Theme.ACCENT),
+                ("Action", "ALLOW" if r.allow else "DENY", Theme.ALLOW if r.allow else Theme.DENY),
+                ("Hits", f"{len(hits)} device(s)", Theme.NORMAL),
+                ("Rule", r.raw, Theme.MUTED),
+            ]
+            for d in hits[: max(1, h - 6)]:
+                rows.append(("Match", f"{d.devname} [{d.subsystem}] {d.info}".strip(), Theme.NORMAL))
+
+        ry = y
+        for label, val, col in rows:
+            if ry >= y + h:
+                break
+            safe_addnstr(win, ry, x + 1, f"{label:<7}", 8, curses.color_pair(Theme.MUTED) | curses.A_BOLD)
+            vw = w - 10
+            if vw > 4:
+                safe_addnstr(win, ry, x + 9, val[:vw], vw, curses.color_pair(col))
+                ry += 1
+                if len(val) > vw and ry < y + h and label in ("Rule", "Path", "Links"):
+                    safe_addnstr(win, ry, x + 9, val[vw: vw * 2], vw, curses.color_pair(col))
+                    ry += 1
+            else:
+                ry += 1
+
+    def _picker_mutate(self, action: str) -> None:
+        if not self.picker_items or not (0 <= self.picker_idx < len(self.picker_items)):
+            return
+        item = self.picker_items[self.picker_idx]
+        if self.picker_scope == "devices":
+            if self.picker_marked:
+                targets = [d for d in self.devices if d.key in self.picker_marked]
+            else:
+                assert isinstance(item, Device)
+                targets = [item]
+            n = self.doc.set_devices_policy(targets, action)
+            self.picker_marked.clear()
+            self.recompute()
+            self._recompute_picker()
+            if n:
+                lbl = targets[0].devname if len(targets) == 1 else f"{len(targets)} devices"
+                self.set_msg(f"Picker: {lbl} -> {action.upper()} ({n} change{'s' if n != 1 else ''})", Theme.ALLOW if action == "allow" else (Theme.DENY if action == "deny" else Theme.ACCENT))
+            else:
+                self.set_msg("Picker: already in requested state", Theme.MUTED)
+        elif self.picker_scope == "subsystems":
+            assert isinstance(item, tuple)
+            sub, al, tot = item
+            act = ("deny" if al > tot // 2 else "allow") if action == "toggle" else action
+            if self.doc.set_subsystem_policy(sub, act):
+                self.recompute()
+                self._recompute_picker()
+                self.set_msg(f"Picker: subsystem '{sub}' -> {act.upper()}", Theme.ALLOW if act == "allow" else Theme.DENY)
+        else:
+            assert isinstance(item, Rule)
+            if action == "toggle":
+                r_idx = next((i for i, r in enumerate(self.doc.rules) if r.line_no == item.line_no), None)
+                if r_idx is not None and self.doc.toggle_rule_allow(r_idx):
+                    self.recompute()
+                    self._recompute_picker()
+                    self.set_msg(f"Picker: toggled rule L{item.line_no}", Theme.ACCENT)
+
+    def _picker_jump(self) -> None:
+        if not self.picker_items or not (0 <= self.picker_idx < len(self.picker_items)):
+            self.mode = "NORMAL"
+            return
+        item = self.picker_items[self.picker_idx]
+        self.mode = "NORMAL"
+        if self.picker_scope == "devices":
+            assert isinstance(item, Device)
+            self.tab = 0
+            self.sub_idx = 0
+            self.selected_rule_filter = None
+            self.search_query = ""
+            self.focus = "devices"
+            self.recompute()
+            for idx, d in enumerate(self.filtered):
+                if d.key == item.key:
+                    self.dev_idx = idx
+                    break
+            self.set_msg(f"Jumped to {item.devnode}", Theme.ACCENT)
+        elif self.picker_scope == "subsystems":
+            assert isinstance(item, tuple)
+            sub_name = item[0]
+            self.tab = 0
+            self.selected_rule_filter = None
+            self.search_query = ""
+            for idx, (name, _, _) in enumerate(self.subsystems):
+                if name == sub_name:
+                    self.sub_idx = idx
+                    break
+            self.dev_idx = 0
+            self.dev_scroll = 0
+            self.focus = "devices"
+            self.recompute()
+            self.set_msg(f"Opened subsystem '{sub_name}' ({len(self.filtered)} devices)", Theme.ACCENT)
+        else:
+            assert isinstance(item, Rule)
+            self.tab = 0
+            self.sub_idx = 0
+            self.selected_rule_filter = item.line_no
+            self.search_query = ""
+            self.focus = "devices"
+            self.recompute()
+            self.set_msg(f"Filtered to devices matching rule L{item.line_no} (Esc to clear)", Theme.ACCENT)
+
+    def _handle_picker_key(self, ch: int) -> None:
+        if ch == 27:  # Esc
+            self.mode = "NORMAL"
+            return
+        if ch == curses.KEY_MOUSE:
+            try:
+                _, _, _, _, bstate = curses.getmouse()
+                if bstate & curses.BUTTON4_PRESSED and self.picker_items:
+                    self.picker_idx = max(0, self.picker_idx - 3)
+                elif hasattr(curses, "BUTTON5_PRESSED") and (bstate & curses.BUTTON5_PRESSED) and self.picker_items:
+                    self.picker_idx = min(len(self.picker_items) - 1, self.picker_idx + 3)
+            except curses.error:
+                pass
+            return
+        if ch in (10, 13, curses.KEY_ENTER):
+            self._picker_jump()
+            return
+        if ch == 9:  # Tab: cycle scope
+            order = ("devices", "subsystems", "rules")
+            self.picker_scope = order[(order.index(self.picker_scope) + 1) % len(order)]
+            self.picker_idx = 0
+            self.picker_scroll = 0
+            self._recompute_picker()
+            return
+        if ch in (curses.KEY_BTAB, 0):  # Shift-Tab or Ctrl-Space: mark device
+            if self.picker_scope == "devices" and self.picker_items and 0 <= self.picker_idx < len(self.picker_items):
+                d = self.picker_items[self.picker_idx]
+                assert isinstance(d, Device)
+                if d.key in self.picker_marked:
+                    self.picker_marked.remove(d.key)
+                else:
+                    self.picker_marked.add(d.key)
+                if self.picker_idx + 1 < len(self.picker_items):
+                    self.picker_idx += 1
+            return
+        if ch == 5:  # Ctrl-e: toggle mark all matched devices
+            if self.picker_scope == "devices" and self.picker_items:
+                keys = {d.key for d in self.picker_items if isinstance(d, Device)}
+                if keys.issubset(self.picker_marked):
+                    self.picker_marked.difference_update(keys)
+                else:
+                    self.picker_marked.update(keys)
+            return
+        if ch in (14, curses.KEY_DOWN):  # Ctrl-n / Down
+            if self.picker_items:
+                self.picker_idx = min(len(self.picker_items) - 1, self.picker_idx + 1)
+            return
+        if ch in (16, curses.KEY_UP):  # Ctrl-p / Up
+            if self.picker_items:
+                self.picker_idx = max(0, self.picker_idx - 1)
+            return
+        if ch in (4, curses.KEY_NPAGE):  # Ctrl-d / PgDn
+            if self.picker_items:
+                self.picker_idx = min(len(self.picker_items) - 1, self.picker_idx + 10)
+            return
+        if ch in (21, curses.KEY_PPAGE):  # Ctrl-u / PgUp
+            if self.picker_items:
+                self.picker_idx = max(0, self.picker_idx - 10)
+            return
+        if ch == 1:  # Ctrl-a: allow
+            self._picker_mutate("allow")
+            return
+        if ch in (2, 24):  # Ctrl-b / Ctrl-x: block
+            self._picker_mutate("deny")
+            return
+        if ch == 20:  # Ctrl-t: toggle
+            self._picker_mutate("toggle")
+            return
+        if ch == 18:  # Ctrl-r: reset override
+            self._picker_mutate("inherit")
+            return
+        if ch == 6:  # Ctrl-f: apply query to main Devices view
+            q = self.picker_query.strip()
+            self.mode = "NORMAL"
+            self.tab = 0
+            self.sub_idx = 0
+            self.selected_rule_filter = None
+            self.search_query = q
+            self.focus = "devices"
+            self.recompute()
+            self.set_msg(f"Applied filter /{q}/ ({len(self.filtered)} matches)" if q else "Filter cleared", Theme.ACCENT)
+            return
+        if ch == 12:  # Ctrl-l: clear query
+            if self.picker_query:
+                self.picker_query = ""
+                self.picker_idx = 0
+                self.picker_scroll = 0
+                self._recompute_picker()
+            return
+        if ch == 23:  # Ctrl-w: delete last word
+            if self.picker_query:
+                self.picker_query = re.sub(r"\S+\s*$", "", self.picker_query)
+                self.picker_idx = 0
+                self.picker_scroll = 0
+                self._recompute_picker()
+            return
+        if ch in (curses.KEY_BACKSPACE, 127, 8):
+            if self.picker_query:
+                self.picker_query = self.picker_query[:-1]
+                self.picker_idx = 0
+                self.picker_scroll = 0
+                self._recompute_picker()
+            return
+        if 32 <= ch <= 126:
+            self.picker_query += chr(ch)
+            self.picker_idx = 0
+            self.picker_scroll = 0
+            self._recompute_picker()
+
+    # ------------------------------------------------------------------
+    # Input Handling
+    # ------------------------------------------------------------------
+
+    def handle_key(self, ch: int) -> None:
+        if ch == curses.KEY_RESIZE:
+            return
+
+        if self.mode == "PICKER":
+            self._handle_picker_key(ch)
+            return
+        if self.mode == "SEARCH":
+            self._handle_search_key(ch)
+            return
+        if self.mode == "COMMAND":
+            self._handle_command_key(ch)
+            return
+        if self.mode == "WHICHKEY":
+            self._handle_whichkey_key(ch)
+            return
+        if self.mode in ("HELP", "DIFF"):
+            self._handle_overlay_key(ch)
+            return
+        if self.mode == "CONFIRM":
+            self._handle_confirm_key(ch)
+            return
+
+        # Mouse wheel / click
+        if ch == curses.KEY_MOUSE:
+            self._handle_mouse()
+            return
+
+        # Double-g (`gg`) jump to top
+        if self.pending_g:
+            self.pending_g = False
+            if ch == ord("g"):
+                self._move_cursor(-999999)
+                return
+
+        if ch == 27:  # Esc
+            if self.mode == "VISUAL":
+                self.mode = "NORMAL"
+                self.visual_anchor = None
+                self.set_msg("Exited Visual mode", Theme.MUTED)
+            elif self.marked:
+                self.marked.clear()
+                self.set_msg("Cleared marks", Theme.MUTED)
+            elif self.search_query or self.selected_rule_filter is not None:
+                self.search_query = ""
+                self.selected_rule_filter = None
+                self.recompute()
+                self.set_msg("Cleared search & rule filter", Theme.MUTED)
+            return
+
+        if ch == ord(" "):
+            self.mode = "WHICHKEY"
+            return
+        if ch == ord("?"):
+            self._open_help()
+            return
+        if ch == ord(":"):
+            self.mode = "COMMAND"
+            self.cmd_buf = ""
+            return
+        if ch == 16:  # Ctrl-p: Telescope Search List from anywhere
+            self._open_picker("devices")
+            return
+        if ch == ord("/"):
+            self.mode = "SEARCH"
+            self.search_buf = self.search_query
+            return
+        if ch == ord("q"):
+            self._exec_command("q")
+            return
+
+        # Tabs 1..5
+        if ord("1") <= ch <= ord("5"):
+            self.tab = ch - ord("1")
+            self.selected_rule_filter = None
+            if self.tab == 4:
+                self.mode = "NORMAL"
+                self.visual_anchor = None
+            self.recompute()
+            return
+
+        # Navigation
+        if ch in (ord("j"), curses.KEY_DOWN):
+            self._move_cursor(1)
+        elif ch in (ord("k"), curses.KEY_UP):
+            self._move_cursor(-1)
+        elif ch == ord("g"):
+            self.pending_g = True
+        elif ch == ord("G"):
+            self._move_cursor(999999)
+        elif ch == 4 or ch == curses.KEY_NPAGE:  # Ctrl-d / PgDn
+            self._move_cursor(15)
+        elif ch == 21 or ch == curses.KEY_PPAGE:  # Ctrl-u / PgUp
+            self._move_cursor(-15)
+        elif ch in (ord("h"), curses.KEY_LEFT):
+            if self.tab != 4 and self.show_sidebar:
+                self.focus = "subsystems"
+        elif ch in (ord("l"), curses.KEY_RIGHT):
+            if self.tab != 4:
+                self.focus = "devices"
+        elif ch == 9:  # Tab
+            if self.tab != 4 and self.show_sidebar:
+                self.focus = "devices" if self.focus == "subsystems" else "subsystems"
+        elif ch == ord("u"):
+            if self.doc.undo():
+                self.recompute()
+                self.set_msg("Undo", Theme.ACCENT)
+            else:
+                self.set_msg("Nothing to undo", Theme.MUTED)
+        elif ch == 18:  # Ctrl-r
+            if self.doc.redo():
+                self.recompute()
+                self.set_msg("Redo", Theme.ACCENT)
+            else:
+                self.set_msg("Nothing to redo", Theme.MUTED)
+        elif ch == ord("w"):
+            self._do_save()
+        elif ch == ord("s") and self.tab != 4:
+            order = ("name", "status", "subsystem", "majmin")
+            self.sort_mode = order[(order.index(self.sort_mode) + 1) % len(order)]
+            self.recompute()
+            self.set_msg(f"Sort: {self.sort_mode}", Theme.ACCENT)
+        elif ch == ord("e"):
+            self.show_sidebar = not self.show_sidebar
+            if not self.show_sidebar:
+                self.focus = "devices"
+        elif ch == ord("i"):
+            self.show_inspector = not self.show_inspector
+        elif self.tab == 4:
+            self._handle_rules_tab_key(ch)
+        else:
+            self._handle_devices_tab_key(ch)
+
+    def _handle_devices_tab_key(self, ch: int) -> None:
+        if ch == ord("a"):
+            self._run_apply_targets("allow")
+        elif ch in (ord("b"), ord("x")):
+            self._run_apply_targets("deny")
+        elif ch in (ord("t"), 10, 13, curses.KEY_ENTER):
+            if self.focus == "subsystems" and ch in (10, 13, curses.KEY_ENTER):
+                self.focus = "devices"
+            else:
+                self._run_apply_targets("toggle")
+        elif ch in (ord("c"), curses.KEY_BACKSPACE, 127, 8):
+            self._run_apply_targets("inherit")
+        elif ch == ord("V") and self.focus == "devices":
+            if self.mode == "VISUAL":
+                self.mode = "NORMAL"
+                self.visual_anchor = None
+            else:
+                self.mode = "VISUAL"
+                self.visual_anchor = self.dev_idx
+                self.set_msg("VISUAL mode: j/k to select range, a:allow b:block c:clear Esc:cancel", Theme.OVR_DENY)
+        elif ch == ord("f"):
+            self._open_picker("devices")
+        elif ch == ord("m") and self.focus == "devices":
+            d = self.current_device()
+            if d is not None:
+                if d.key in self.marked:
+                    self.marked.remove(d.key)
+                else:
+                    self.marked.add(d.key)
+                self._move_cursor(1)
+
+    def _handle_rules_tab_key(self, ch: int) -> None:
+        if not self.doc.rules:
+            return
+        if ch in (ord("t"), 10, 13, curses.KEY_ENTER):
+            if self.doc.toggle_rule_allow(self.rule_idx):
+                self.recompute()
+                self.set_msg("Toggled rule allow/deny (unsaved)", Theme.ACCENT)
+        elif ch == ord("d"):
+            if self.doc.delete_rule(self.rule_idx):
+                self.recompute()
+                self.set_msg("Deleted rule (unsaved)", Theme.DENY)
+            else:
+                self.set_msg("Cannot delete final catch-all rule (toggle it with t instead)", Theme.WARN)
+        elif ch == ord("J"):
+            nxt = self.doc.move_rule(self.rule_idx, 1)
+            if nxt is not None:
+                self.rule_idx = nxt
+                self.recompute()
+                self.set_msg("Moved rule down", Theme.ACCENT)
+        elif ch == ord("K"):
+            nxt = self.doc.move_rule(self.rule_idx, -1)
+            if nxt is not None:
+                self.rule_idx = nxt
+                self.recompute()
+                self.set_msg("Moved rule up", Theme.ACCENT)
+        elif ch == ord("f"):
+            r = self.doc.rules[self.rule_idx]
+            self.selected_rule_filter = r.line_no
+            self.tab = 0
+            self.sub_idx = 0
+            self.focus = "devices"
+            self.recompute()
+            self.set_msg(f"Filtered to devices matching rule L{r.line_no} (Esc to clear)", Theme.ACCENT)
+
+    def _handle_whichkey_key(self, ch: int) -> None:
+        self.mode = "NORMAL"
+        if ch == 27:
+            return
+        if ch in (ord(" "), ord("f"), ord("/")):
+            self._open_picker("devices")
+            return
+        if ch == ord("a"):
+            self._do_apply(full_replay=False)
+        elif ch == ord("w"):
+            self._do_save()
+        elif ch == ord("d"):
+            self._open_diff()
+        elif ch == ord("m"):
+            new_default = not self.doc.default_allow
+            self.doc.set_default_mode(new_default)
+            self.recompute()
+            self.set_msg(f"Switched default policy -> {self.doc.mode_name} (unsaved)", Theme.WARN)
+        elif ch in (ord("p"), ord("P")):
+            d = self.current_device()
+            if d is None:
+                self.set_msg("No device selected", Theme.WARN)
+                return
+            act = "deny" if ch == ord("p") else "allow"
+            self.doc.set_path_policy(d.subsystem, d.controller, act)
+            self.recompute()
+            self.set_msg(f"Controller {d.controller} ({d.subsystem}) -> {act.upper()}", Theme.ALLOW if act == "allow" else Theme.DENY)
+        elif ch in (ord("s"), ord("S")):
+            d = self.current_device()
+            sub = d.subsystem if d is not None else (self.subsystems[self.sub_idx][0] if self.subsystems else "All")
+            if sub == "All":
+                self.set_msg("Select a device or subsystem first", Theme.WARN)
+                return
+            act = "deny" if ch == ord("s") else "allow"
+            self.doc.set_subsystem_policy(sub, act)
+            self.recompute()
+            self.set_msg(f"Subsystem '{sub}' -> {act.upper()}", Theme.ALLOW if act == "allow" else Theme.DENY)
+        elif ch == ord("c"):
+            self.confirm_prompt = "Clear ALL manual mdevd-ctl overrides? (y/n)"
+            self.confirm_action = "clear_overrides"
+            self.mode = "CONFIRM"
+        elif ch == ord("r"):
+            self.rescan()
+            self.set_msg(f"Rescanned {len(self.devices)} sysfs devices", Theme.ACCENT)
+        elif ch == ord("R"):
+            self._do_apply(full_replay=True)
+        elif ch == ord("e"):
+            self.show_sidebar = not self.show_sidebar
+            if not self.show_sidebar:
+                self.focus = "devices"
+        elif ch == ord("i"):
+            self.show_inspector = not self.show_inspector
+        elif ord("1") <= ch <= ord("5"):
+            self.tab = ch - ord("1")
+            self.recompute()
+        elif ch == ord("q"):
+            self._exec_command("q")
+
+    def _handle_search_key(self, ch: int) -> None:
+        if ch == 27:
+            self.mode = "NORMAL"
+            self.search_query = ""
+            self.search_buf = ""
+            self.recompute()
+            self.set_msg("Search cleared", Theme.MUTED)
+        elif ch in (6, 16):  # Ctrl-f / Ctrl-p: promote inline filter to floating Search List
+            q = self.search_buf
+            self.search_buf = ""
+            self._open_picker("devices", q)
+        elif ch in (10, 13, curses.KEY_ENTER):
+            self.search_query = self.search_buf
+            self.mode = "NORMAL"
+            self.recompute()
+            self.set_msg(f"Filter: /{self.search_query}/ ({len(self.filtered)} matches)" if self.search_query else "Filter cleared", Theme.ACCENT)
+        elif ch in (curses.KEY_BACKSPACE, 127, 8):
+            self.search_buf = self.search_buf[:-1]
+            self.recompute()
+        elif 32 <= ch <= 126:
+            self.search_buf += chr(ch)
+            self.recompute()
+
+    def _handle_command_key(self, ch: int) -> None:
+        if ch == 27:
+            self.mode = "NORMAL"
+            self.cmd_buf = ""
+        elif ch in (10, 13, curses.KEY_ENTER):
+            cmd = self.cmd_buf
+            self.mode = "NORMAL"
+            self.cmd_buf = ""
+            self._exec_command(cmd)
+        elif ch in (curses.KEY_BACKSPACE, 127, 8):
+            self.cmd_buf = self.cmd_buf[:-1]
+        elif 32 <= ch <= 126:
+            self.cmd_buf += chr(ch)
+
+    def _handle_overlay_key(self, ch: int) -> None:
+        if ch in (27, ord("q")):
+            self.mode = "NORMAL"
+        elif ch in (ord("j"), curses.KEY_DOWN):
+            self.overlay_scroll += 1
+        elif ch in (ord("k"), curses.KEY_UP):
+            self.overlay_scroll = max(0, self.overlay_scroll - 1)
+        elif ch in (4, curses.KEY_NPAGE):
+            self.overlay_scroll += 12
+        elif ch in (21, curses.KEY_PPAGE):
+            self.overlay_scroll = max(0, self.overlay_scroll - 12)
+        elif self.mode == "DIFF" and ch == ord("w"):
+            self.mode = "NORMAL"
+            self._do_save()
+        elif self.mode == "DIFF" and ch == ord("a"):
+            self.mode = "NORMAL"
+            self._do_apply(full_replay=False)
+
+    def _handle_confirm_key(self, ch: int) -> None:
+        act = self.confirm_action
+        self.mode = "NORMAL"
+        self.confirm_action = ""
+        if act == "quit":
+            if ch == ord("y"):
+                self.running = False
+            elif ch == ord("w"):
+                ok, msg = save_policy(self.doc)
+                if ok:
+                    self.running = False
+                else:
+                    self.set_msg(msg, Theme.DENY)
+            elif ch == ord("a"):
+                self._do_apply(full_replay=False)
+                if not self.doc.dirty:
+                    self.running = False
+            else:
+                self.set_msg("Quit cancelled", Theme.MUTED)
+        elif act == "clear_overrides":
+            if ch in (ord("y"), ord("Y")):
+                if self.doc.clear_all_overrides():
+                    self.recompute()
+                    self.set_msg("Cleared all manual overrides (unsaved)", Theme.WARN)
+                else:
+                    self.set_msg("No manual overrides to clear", Theme.MUTED)
+            else:
+                self.set_msg("Cancelled", Theme.MUTED)
+
+    def _handle_mouse(self) -> None:
+        try:
+            _, mx, my, _, bstate = curses.getmouse()
+        except curses.error:
+            return
+        if bstate & curses.BUTTON4_PRESSED:
+            self._move_cursor(-3)
+        elif hasattr(curses, "BUTTON5_PRESSED") and (bstate & curses.BUTTON5_PRESSED):
+            self._move_cursor(3)
+
+    def _move_cursor(self, delta: int) -> None:
+        if self.tab == 4:
+            if self.doc.rules:
+                self.rule_idx = max(0, min(len(self.doc.rules) - 1, self.rule_idx + delta))
+            return
+        if self.focus == "subsystems":
+            if self.subsystems:
+                prev = self.sub_idx
+                self.sub_idx = max(0, min(len(self.subsystems) - 1, self.sub_idx + delta))
+                if self.sub_idx != prev:
+                    self.dev_idx = 0
+                    self.dev_scroll = 0
+                    self.recompute()
+            return
+        if self.filtered:
+            self.dev_idx = max(0, min(len(self.filtered) - 1, self.dev_idx + delta))
+
+    def run(self, stdscr: curses.window) -> None:
+        curses.curs_set(0)
+        stdscr.keypad(True)
+        try:
+            curses.mousemask(curses.ALL_MOUSE_EVENTS)
+        except curses.error:
+            pass
+        Theme.init()
+        while self.running:
+            self.draw(stdscr)
+            stdscr.refresh()
+            try:
+                ch = stdscr.getch()
+            except KeyboardInterrupt:
+                self._exec_command("q")
+                continue
+            if ch != -1:
+                self.handle_key(ch)
+
+
+def run_tui(conf: Path, slashsys: Path, slashdev: Path) -> int:
+    os.environ.setdefault("ESCDELAY", "25")
+    doc = PolicyDocument.load(conf)
+    app = LazyMdevdTUI(doc, slashsys=slashsys, slashdev=slashdev)
+    curses.wrapper(app.run)
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# CLI Subcommands
+# ---------------------------------------------------------------------------
+
+def _resolve_targets(devices: list[Device], names: list[str], subsystem: str | None) -> list[Device]:
+    targets: list[Device] = []
+    if subsystem and not names:
+        return [d for d in devices if d.subsystem == subsystem]
+    for raw in names:
+        clean = raw.removeprefix("/dev/")
+        matched = [
+            d for d in devices
+            if (d.devname == clean or d.devnode == raw)
+            and (subsystem is None or d.subsystem == subsystem)
+        ]
+        targets.extend(matched)
+    return targets
+
+
+def cli_main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="mdevd-ctl",
+        description="LazyVim-style TUI & CLI device policy controller for mdevd + systemd-udevd.",
+    )
+    parser.add_argument("-f", "--conf", type=Path, default=DEFAULT_CONF, help="Path to mdev.conf (default: /etc/mdev.conf)")
+    parser.add_argument("-s", "--sys", dest="slashsys", type=Path, default=DEFAULT_SYS, help="Path to sysfs (default: /sys)")
+    parser.add_argument("-d", "--dev", dest="slashdev", type=Path, default=DEFAULT_DEV, help="Path to /dev (default: /dev)")
+
+    sub = parser.add_subparsers(dest="cmd")
+    sub.add_parser("tui", help="Launch LazyVim-style interactive TUI (default)")
+
+    p_st = sub.add_parser("status", help="Show service status, mode, and device policy summary")
+    p_st.add_argument("--json", action="store_true", help="JSON output")
+
+    p_ls = sub.add_parser("list", help="Enumerate sysfs devices with effective policy")
+    p_ls.add_argument("--allowed", action="store_true", help="Only allowed devices")
+    p_ls.add_argument("--blocked", action="store_true", help="Only blocked devices")
+    p_ls.add_argument("--overrides", action="store_true", help="Only manually overridden devices")
+    p_ls.add_argument("--subsystem", help="Filter by subsystem")
+    p_ls.add_argument("--search", help="Regex/substring search across name/subsystem/path/info")
+    p_ls.add_argument("--json", action="store_true", help="JSON output")
+
+    p_chk = sub.add_parser("check", help="Inspect policy & node status for specific device(s)")
+    p_chk.add_argument("devices", nargs="+", help="Device name(s), e.g. video6 or /dev/sda")
+
+    for act in ("allow", "deny", "clear"):
+        p_act = sub.add_parser(act, help=f"{act.capitalize()} device(s) or subsystem")
+        p_act.add_argument("devices", nargs="*", help="Device name(s), e.g. sda video6")
+        p_act.add_argument("--subsystem", help="Target entire subsystem (or disambiguate device)")
+        p_act.add_argument("--path", action="store_true", help="Apply to controller DEVPATH prefix of target device")
+        if act == "clear":
+            p_act.add_argument("--all", action="store_true", help="Clear all mdevd-ctl overrides")
+        p_act.add_argument("--apply", action="store_true", help="Reload mdevd/udevd and replay immediately")
+        p_act.add_argument("--no-cleanup", action="store_true", help="Do not unlink newly blocked /dev nodes")
+
+    p_mode = sub.add_parser("mode", help="Show or switch default policy (blacklist=default allow, whitelist=default deny)")
+    p_mode.add_argument("target", nargs="?", choices=("blacklist", "whitelist"))
+    p_mode.add_argument("--apply", action="store_true", help="Reload mdevd/udevd and replay immediately")
+
+    sub.add_parser("rules", help="List rules in mdev.conf with live match counts")
+
+    p_ap = sub.add_parser("apply", help="Validate mdev.conf, reload mdevd/udevd, and replay")
+    p_ap.add_argument("--full", action="store_true", help="Restart mdevd and run full /etc/mdevd-udev/trigger")
+    p_ap.add_argument("--no-cleanup", action="store_true", help="Do not unlink blocked nodes")
+
+    args = parser.parse_args(argv)
+
+    if args.cmd in (None, "tui"):
+        if not sys.stdin.isatty() or not sys.stdout.isatty():
+            print("mdevd-ctl: TUI requires an interactive TTY (use --help for CLI subcommands)", file=sys.stderr)
+            return 2
+        return run_tui(args.conf, args.slashsys, args.slashdev)
+
+    doc = PolicyDocument.load(args.conf)
+    devices = enumerate_devices(args.slashsys, args.slashdev)
+    doc.evaluate(devices)
+
+    if args.cmd == "status":
+        allow_n = sum(1 for d in devices if d.allowed)
+        deny_n = len(devices) - allow_n
+        ovr_n = sum(1 for d in devices if d.override_state != "inherit")
+        nodes_n = sum(1 for d in devices if d.dev_exists)
+        svc = {}
+        if shutil.which("systemctl"):
+            for unit in ("mdevd.service", "systemd-udevd.service"):
+                cp = subprocess.run(["systemctl", "is-active", unit], capture_output=True, text=True)
+                svc[unit] = cp.stdout.strip() or "unknown"
+        data = {
+            "conf": str(doc.path),
+            "mode": doc.mode_name.lower(),
+            "default_allow": doc.default_allow,
+            "total_devices": len(devices),
+            "allowed": allow_n,
+            "blocked": deny_n,
+            "overrides": ovr_n,
+            "dev_nodes_present": nodes_n,
+            "rules": len(doc.rules),
+            "services": svc,
+        }
+        if args.json:
+            print(json.dumps(data, indent=2))
+        else:
+            print(f"Config   : {data['conf']} ({doc.mode_name}, {len(doc.rules)} rules)")
+            print(f"Devices  : {len(devices)} total ({allow_n} allowed, {deny_n} blocked, {ovr_n} overridden, {nodes_n} in /dev)")
+            if svc:
+                print("Services : " + ", ".join(f"{k}={v}" for k, v in svc.items()))
+        return 0
+
+    if args.cmd == "list":
+        rx = re.compile(args.search, re.IGNORECASE) if args.search else None
+        out = []
+        for d in devices:
+            if args.allowed and not d.allowed:
+                continue
+            if args.blocked and d.allowed:
+                continue
+            if args.overrides and d.override_state == "inherit":
+                continue
+            if args.subsystem and d.subsystem != args.subsystem:
+                continue
+            if rx and rx.search(d.devname) is None and rx.search(f"{d.devname} {d.subsystem} {d.devpath} {d.info} {d.majmin}") is None:
+                continue
+            out.append(d)
+        if args.json:
+            print(json.dumps([
+                {
+                    "devname": d.devname,
+                    "devnode": d.devnode,
+                    "subsystem": d.subsystem,
+                    "kind": d.kind,
+                    "major": d.major,
+                    "minor": d.minor,
+                    "devpath": d.devpath,
+                    "allowed": d.allowed,
+                    "override": d.override_state,
+                    "dev_exists": d.dev_exists,
+                    "rule_line": d.matched_rule.line_no if d.matched_rule else None,
+                    "info": d.info,
+                }
+                for d in out
+            ], indent=2))
+        else:
+            print(f"{'POLICY':<9} {'DEV':<3} {'DEVNAME':<24} {'SUBSYSTEM':<16} {'MAJ:MIN':<8} INFO")
+            for d in out:
+                pol = "+WHITE" if d.override_state == "allow" else ("-BLACK" if d.override_state == "deny" else ("ALLOW" if d.allowed else "DENY"))
+                node = "●" if d.dev_exists else "○"
+                print(f"{pol:<9} {node:<3} {d.devname:<24} {d.subsystem:<16} {d.majmin:<8} {d.info or d.devpath}")
+        return 0
+
+    if args.cmd == "check":
+        rc = 0
+        for raw in args.devices:
+            clean = raw.removeprefix("/dev/")
+            hits = [d for d in devices if d.devname == clean or d.devnode == raw]
+            if not hits:
+                print(f"{raw}: not found in {args.slashsys}/dev", file=sys.stderr)
+                rc = 1
+                continue
+            for d in hits:
+                rule_s = f"L{d.matched_rule.line_no} ({d.matched_rule.scope_label()}): {d.matched_rule.raw}" if d.matched_rule else "none"
+                print(f"{d.devnode} [{d.subsystem} {d.kind} {d.majmin}] -> {'ALLOW' if d.allowed else 'DENY'} (override={d.override_state})")
+                print(f"  devpath : {d.devpath}")
+                print(f"  node    : {'present ' + d.dev_mode + ' ' + d.dev_owner if d.dev_exists else 'absent'}")
+                print(f"  rule    : {rule_s}")
+        return rc
+
+    if args.cmd in ("allow", "deny", "clear"):
+        act = "inherit" if args.cmd == "clear" else args.cmd
+        if args.cmd == "clear" and getattr(args, "all", False):
+            changed = doc.clear_all_overrides()
+        elif args.subsystem and not args.devices:
+            changed = doc.set_subsystem_policy(args.subsystem, act)
+        else:
+            if not args.devices:
+                print(f"Specify device name(s) or --subsystem (or --all for clear)", file=sys.stderr)
+                return 2
+            targets = _resolve_targets(devices, args.devices, args.subsystem)
+            if not targets:
+                print(f"No matching sysfs devices for: {', '.join(args.devices)}", file=sys.stderr)
+                return 1
+            if args.path:
+                changed = False
+                for t in targets:
+                    changed |= doc.set_path_policy(t.subsystem, t.controller, act)
+            else:
+                changed = doc.set_devices_policy(targets, act) > 0
+
+        if not changed and not args.apply:
+            print("No policy changes needed.")
+            return 0
+        if args.apply:
+            ok, msg = apply_policy(doc, devices, full_replay=False, cleanup_blocked=not args.no_cleanup, slashdev=args.slashdev)
+        else:
+            ok, msg = save_policy(doc)
+        print(msg, file=sys.stdout if ok else sys.stderr)
+        return 0 if ok else 1
+
+    if args.cmd == "mode":
+        if not args.target:
+            print(f"{doc.mode_name.lower()} (default={'allow' if doc.default_allow else 'deny'})")
+            return 0
+        doc.set_default_mode(args.target == "blacklist")
+        if args.apply:
+            ok, msg = apply_policy(doc, devices, full_replay=True, slashdev=args.slashdev)
+        else:
+            ok, msg = save_policy(doc)
+        print(msg, file=sys.stdout if ok else sys.stderr)
+        return 0 if ok else 1
+
+    if args.cmd == "rules":
+        counts: dict[int, int] = {}
+        for d in devices:
+            if d.matched_rule is not None:
+                counts[d.matched_rule.line_no] = counts.get(d.matched_rule.line_no, 0) + 1
+        print(f"{'LINE':<5} {'SCOPE':<13} {'ACT':<6} {'HITS':>5}  RULE")
+        for r in doc.rules:
+            print(f"L{r.line_no:<4} {r.scope_label():<13} {'ALLOW' if r.allow else 'DENY':<6} {counts.get(r.line_no, 0):>5}  {r.raw}")
+        return 0
+
+    if args.cmd == "apply":
+        ok, msg = apply_policy(doc, devices, full_replay=args.full, cleanup_blocked=not args.no_cleanup, slashdev=args.slashdev)
+        print(msg, file=sys.stdout if ok else sys.stderr)
+        return 0 if ok else 1
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(cli_main())
