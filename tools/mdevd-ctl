@@ -14,6 +14,7 @@ import curses
 import dataclasses
 import difflib
 import grp
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -25,15 +26,21 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import Callable
 import uuid
 
 DEFAULT_CONF = Path("/etc/mdev.conf")
 DEFAULT_SYS = Path("/sys")
 DEFAULT_DEV = Path("/dev")
+DEFAULT_UDEV_DATA = Path("/run/udev/data")
+DEFAULT_STATE_FILE = Path("/run/mdevd/ctl-state.json")
 DEFAULT_ALLOW_AWK = Path("/etc/mdevd-udev/allow.awk")
 DEFAULT_TRIGGER = Path("/etc/mdevd-udev/trigger")
 DEFAULT_MDEVD = Path("/usr/local/bin/mdevd")
 DEFAULT_BACKUP_DIR = Path("/var/backups/mdevd-ctl")
+TARGETED_REPLAY_LIMIT = 80
+
+_AUTO_STATE_FILE = object()
 
 OVERRIDE_START = "# >>> mdevd-ctl overrides (managed by mdevd-ctl; first-match precedence) >>>"
 OVERRIDE_END = "# <<< mdevd-ctl overrides <<<"
@@ -75,6 +82,74 @@ def owner_str(uid: int, gid: int) -> str:
     except KeyError:
         g = str(gid)
     return f"{u}:{g}"
+
+
+def text_sha256(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", errors="surrogateescape")).hexdigest()
+
+
+def _canon_path(path: Path) -> str:
+    try:
+        return str(path.resolve())
+    except OSError:
+        return str(path)
+
+
+def default_state_file(conf: Path) -> Path | None:
+    if _canon_path(conf) == _canon_path(DEFAULT_CONF):
+        return DEFAULT_STATE_FILE
+    return None
+
+
+def load_applied_state(state_file: Path | None, conf: Path) -> tuple[str | None, str | None]:
+    """Load persisted runtime applied baseline (sha256, text) for conf, if present and matching."""
+    if state_file is None or not state_file.exists():
+        return None, None
+    try:
+        data = json.loads(state_file.read_text(errors="replace"))
+    except (OSError, json.JSONDecodeError):
+        return None, None
+    if not isinstance(data, dict):
+        return None, None
+    if data.get("conf") != _canon_path(conf):
+        return None, None
+    sha = data.get("applied_sha256")
+    txt = data.get("applied_text")
+    if not isinstance(sha, str) or not sha:
+        return None, None
+    if txt is not None and (not isinstance(txt, str) or text_sha256(txt) != sha):
+        txt = None
+    return sha, txt
+
+
+def save_applied_state(state_file: Path | None, conf: Path, text: str) -> tuple[bool, str]:
+    """Atomically persist runtime applied baseline. Never called by save_policy()."""
+    if state_file is None:
+        return True, ""
+    payload = {
+        "conf": _canon_path(conf),
+        "applied_sha256": text_sha256(text),
+        "applied_text": text,
+        "applied_at": time.time(),
+    }
+    try:
+        state_file.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(prefix=".ctl-state.", dir=str(state_file.parent))
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump(payload, f, indent=2)
+                f.write("\n")
+            os.chmod(tmp_path, 0o644)
+            os.replace(tmp_path, state_file)
+        except OSError:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
+    except OSError as e:
+        return False, f"state file write failed: {e}"
+    return True, ""
 
 
 # ---------------------------------------------------------------------------
@@ -137,13 +212,24 @@ class Device:
     dev_matches: bool
     dev_mode: str
     dev_owner: str
-    # Computed policy fields
+    dev_is_mountpoint: bool = False
+    # Observed udev runtime state
+    udev_record_exists: bool = False
+    udev_allowed: bool = False
+    udev_blocked: bool = False
+    udev_sync: str = ""
+    udev_symlinks: list[str] = dataclasses.field(default_factory=list)
+    udev_props: dict[str, str] = dataclasses.field(default_factory=dict)
+    # Computed Desired / Persisted / Applied / Runtime fields
     allowed: bool = True
+    persisted_allowed: bool = True
+    applied_allowed: bool | None = None
     base_allowed: bool = True
     matched_rule: Rule | None = None
     base_rule: Rule | None = None
     override_state: str = "inherit"  # "allow" | "deny" | "inherit"
     exact_override: Rule | None = None
+    runtime_state: str = "synced"  # synced|missing_node|udev_unsynced|blocked_present|blocked_udev_stale|precreated|protected|foreign
 
     @property
     def key(self) -> tuple[str, str]:
@@ -174,9 +260,30 @@ class Device:
             return str(self.minor)
         return self.uevent.get(key)
 
-    def read_udev_info(self) -> tuple[list[str], dict[str, str]]:
-        """Lazily read symlinks and properties from /run/udev/data."""
-        record = Path("/run/udev/data") / self.dev_id
+    @property
+    def has_drift(self) -> bool:
+        return self.runtime_state in ("missing_node", "udev_unsynced", "blocked_present", "blocked_udev_stale")
+
+    @property
+    def is_runtime_exception(self) -> bool:
+        return self.runtime_state in ("precreated", "protected", "foreign")
+
+    def runtime_label(self) -> str:
+        labels = {
+            "synced": "synced",
+            "missing_node": "DRIFT: missing /dev node",
+            "udev_unsynced": "DRIFT: udev unsynced",
+            "blocked_present": "DRIFT: blocked node present",
+            "blocked_udev_stale": "DRIFT: udev stale allow",
+            "precreated": "exception: pre-created node",
+            "protected": "exception: protected node",
+            "foreign": "exception: foreign/mismatched rdev",
+        }
+        return labels.get(self.runtime_state, self.runtime_state)
+
+    def read_udev_info(self, udev_data_dir: Path = DEFAULT_UDEV_DATA) -> tuple[list[str], dict[str, str]]:
+        """Read symlinks and properties from udev data directory."""
+        record = udev_data_dir / self.dev_id
         symlinks: list[str] = []
         props: dict[str, str] = {}
         try:
@@ -297,9 +404,115 @@ def _extract_info(path: Path, subsystem: str, uevent: dict[str, str]) -> str:
     return sanitize_text(drv or dtype)
 
 
-def enumerate_devices(slashsys: Path = DEFAULT_SYS, slashdev: Path = DEFAULT_DEV) -> list[Device]:
+def _inspect_device_runtime(
+    dev_id: str,
+    kind: str,
+    major: int,
+    minor: int,
+    devname: str,
+    slashdev: Path,
+    udev_data_dir: Path,
+    udev_available: bool,
+) -> tuple[bool, bool, str, str, bool, bool, bool, bool, str, list[str], dict[str, str]]:
+    ifmt = stat.S_IFBLK if kind == "block" else stat.S_IFCHR
+    node = slashdev / devname
+    dev_exists = False
+    dev_matches = False
+    dev_mode = "-"
+    dev_owner = "-"
+    dev_is_mountpoint = False
+    try:
+        st = node.lstat()
+        dev_exists = True
+        dev_matches = (
+            stat.S_IFMT(st.st_mode) == ifmt
+            and st.st_rdev == os.makedev(major, minor)
+        )
+        dev_mode = parse_mode_str(st.st_mode)
+        dev_owner = owner_str(st.st_uid, st.st_gid)
+        dev_is_mountpoint = _is_mountpoint(node)
+    except OSError:
+        pass
+
+    udev_record_exists = False
+    udev_allowed = False
+    udev_blocked = False
+    udev_sync = ""
+    udev_symlinks: list[str] = []
+    udev_props: dict[str, str] = {}
+    if udev_available:
+        rec = udev_data_dir / dev_id
+        try:
+            text = rec.read_text(errors="replace")
+            udev_record_exists = True
+            for line in text.splitlines():
+                if line.startswith("S:"):
+                    udev_symlinks.append(line[2:])
+                elif line.startswith("E:") and "=" in line[2:]:
+                    k, v = line[2:].split("=", 1)
+                    udev_props[k] = v
+            udev_allowed = udev_props.get("MDEVD_ALLOWED") == "1"
+            udev_blocked = udev_props.get("MDEVD_BLOCKED") == "1"
+            udev_sync = udev_props.get("MDEVD_SYNC", "")
+        except OSError:
+            pass
+
+    return (
+        dev_exists,
+        dev_matches,
+        dev_mode,
+        dev_owner,
+        dev_is_mountpoint,
+        udev_record_exists,
+        udev_allowed,
+        udev_blocked,
+        udev_sync,
+        udev_symlinks,
+        udev_props,
+    )
+
+
+def refresh_devices_runtime(
+    devices: list[Device],
+    slashdev: Path = DEFAULT_DEV,
+    udev_data_dir: Path = DEFAULT_UDEV_DATA,
+) -> bool:
+    """Re-read live /dev and udev runtime state onto an existing device list. Returns udev_available."""
+    udev_available = udev_data_dir.is_dir()
+    for d in devices:
+        (
+            d.dev_exists,
+            d.dev_matches,
+            d.dev_mode,
+            d.dev_owner,
+            d.dev_is_mountpoint,
+            d.udev_record_exists,
+            d.udev_allowed,
+            d.udev_blocked,
+            d.udev_sync,
+            d.udev_symlinks,
+            d.udev_props,
+        ) = _inspect_device_runtime(
+            d.dev_id,
+            d.kind,
+            d.major,
+            d.minor,
+            d.devname,
+            slashdev,
+            udev_data_dir,
+            udev_available,
+        )
+    return udev_available
+
+
+def enumerate_devices(
+    slashsys: Path = DEFAULT_SYS,
+    slashdev: Path = DEFAULT_DEV,
+    udev_data_dir: Path = DEFAULT_UDEV_DATA,
+) -> list[Device]:
     devices: list[Device] = []
-    for kind, ifmt in (("block", stat.S_IFBLK), ("char", stat.S_IFCHR)):
+    udev_available = udev_data_dir.is_dir()
+    for kind in ("block", "char"):
         devdir = slashsys / "dev" / kind
         if not devdir.is_dir():
             continue
@@ -337,22 +550,29 @@ def enumerate_devices(slashsys: Path = DEFAULT_SYS, slashdev: Path = DEFAULT_DEV
             except ValueError:
                 devpath = str(resolved)
 
-            node = slashdev / devname
-            dev_exists = False
-            dev_matches = False
-            dev_mode = "-"
-            dev_owner = "-"
-            try:
-                st = node.lstat()
-                dev_exists = True
-                dev_matches = (
-                    stat.S_IFMT(st.st_mode) == ifmt
-                    and st.st_rdev == os.makedev(major, minor)
-                )
-                dev_mode = parse_mode_str(st.st_mode)
-                dev_owner = owner_str(st.st_uid, st.st_gid)
-            except OSError:
-                pass
+            dev_id = f"{'b' if kind == 'block' else 'c'}{major}:{minor}"
+            (
+                dev_exists,
+                dev_matches,
+                dev_mode,
+                dev_owner,
+                dev_is_mountpoint,
+                udev_record_exists,
+                udev_allowed,
+                udev_blocked,
+                udev_sync,
+                udev_symlinks,
+                udev_props,
+            ) = _inspect_device_runtime(
+                dev_id,
+                kind,
+                major,
+                minor,
+                devname,
+                slashdev,
+                udev_data_dir,
+                udev_available,
+            )
 
             info = _extract_info(resolved, subsystem, uevent)
             controller = _extract_controller(devpath, subsystem)
@@ -372,6 +592,13 @@ def enumerate_devices(slashsys: Path = DEFAULT_SYS, slashdev: Path = DEFAULT_DEV
                     dev_matches=dev_matches,
                     dev_mode=dev_mode,
                     dev_owner=dev_owner,
+                    dev_is_mountpoint=dev_is_mountpoint,
+                    udev_record_exists=udev_record_exists,
+                    udev_allowed=udev_allowed,
+                    udev_blocked=udev_blocked,
+                    udev_sync=udev_sync,
+                    udev_symlinks=udev_symlinks,
+                    udev_props=udev_props,
                 )
             )
 
@@ -476,6 +703,9 @@ def _score_device_query(dev: Device, raw_tokens: list[str]) -> int:
         elif low in ("@absent", "is:absent"):
             if dev.dev_exists:
                 return 0
+        elif low in ("@drift", "is:drift"):
+            if not dev.has_drift:
+                return 0
         elif low in ("@blk", "@blockdev", "kind:block"):
             if dev.kind != "block":
                 return 0
@@ -569,29 +799,86 @@ def parse_rule_line(line: str, line_no: int, is_override: bool) -> Rule | None:
     )
 
 
-class PolicyDocument:
-    """In-memory editable representation of /etc/mdev.conf with undo/redo."""
+def _parse_rules_text(text: str) -> list[Rule]:
+    rules: list[Rule] = []
+    in_override = False
+    for idx, line in enumerate(text.splitlines(), 1):
+        st = line.strip()
+        if st == OVERRIDE_START:
+            in_override = True
+            continue
+        if st == OVERRIDE_END:
+            in_override = False
+            continue
+        r = parse_rule_line(line, idx, in_override)
+        if r is not None:
+            rules.append(r)
+    for r in rules[:-1]:
+        r.is_catchall = False
+    return rules
 
-    def __init__(self, text: str, path: Path = DEFAULT_CONF):
+
+def _eval_rules_for_device(rules: list[Rule], dev: Device) -> bool:
+    for r in rules:
+        if r.matches(dev):
+            return r.allow
+    return False
+
+
+class PolicyDocument:
+    """Three-state representation of mdev.conf: Desired (text), Persisted (saved_text), Runtime baseline (applied_text)."""
+
+    def __init__(
+        self,
+        text: str,
+        path: Path = DEFAULT_CONF,
+        *,
+        state_file: Path | None = None,
+        applied_sha256: str | None = None,
+        applied_text: str | None = None,
+    ):
         self.path = path
+        self.state_file = state_file
+        # Persisted (on-disk) state
         self.saved_text = text
+        self.saved_sha256 = text_sha256(text)
+        self.saved_rules: list[Rule] = _parse_rules_text(text)
+        # Desired (in-memory) state
         self.text = text
         self.undo_stack: list[str] = []
         self.redo_stack: list[str] = []
         self.rules: list[Rule] = []
+        # Runtime applied baseline (updated ONLY by successful apply_policy, NEVER by save_policy)
+        self.applied_text: str | None = applied_text
+        self.applied_sha256: str | None = applied_sha256 if applied_sha256 is not None else (text_sha256(applied_text) if applied_text is not None else None)
+        self.applied_rules: list[Rule] | None = _parse_rules_text(applied_text) if applied_text is not None else None
+        self.last_apply_failed: bool = False
+        self.last_apply_error: str = ""
         self._parse()
 
     @classmethod
-    def load(cls, path: Path = DEFAULT_CONF) -> PolicyDocument:
+    def load(cls, path: Path = DEFAULT_CONF, state_file: Path | None | object = _AUTO_STATE_FILE) -> PolicyDocument:
         if path.exists():
             text = path.read_text(errors="replace")
         else:
             text = "# Managed by mdevd-ctl\n.* 0:0 600\n"
-        return cls(text, path)
+        resolved_state: Path | None = default_state_file(path) if state_file is _AUTO_STATE_FILE else state_file  # type: ignore[assignment]
+        applied_sha, applied_txt = load_applied_state(resolved_state, path)
+        return cls(text, path, state_file=resolved_state, applied_sha256=applied_sha, applied_text=applied_txt)
+
+    @property
+    def desired_sha256(self) -> str:
+        return text_sha256(self.text)
 
     @property
     def dirty(self) -> bool:
+        """True when Desired != Persisted."""
         return self.text != self.saved_text
+
+    @property
+    def persisted_differs_from_applied(self) -> bool:
+        """True when Persisted config differs from last known applied baseline."""
+        return self.applied_sha256 is not None and self.saved_sha256 != self.applied_sha256
 
     @property
     def default_allow(self) -> bool:
@@ -605,23 +892,29 @@ class PolicyDocument:
         return "BLACKLIST" if self.default_allow else "WHITELIST"
 
     def _parse(self) -> None:
-        rules: list[Rule] = []
-        in_override = False
-        for idx, line in enumerate(self.text.splitlines(), 1):
-            st = line.strip()
-            if st == OVERRIDE_START:
-                in_override = True
-                continue
-            if st == OVERRIDE_END:
-                in_override = False
-                continue
-            r = parse_rule_line(line, idx, in_override)
-            if r is not None:
-                rules.append(r)
-        # Only the final catch-all rule is treated as the catch-all default.
-        for r in rules[:-1]:
-            r.is_catchall = False
-        self.rules = rules
+        self.rules = _parse_rules_text(self.text)
+
+    def mark_saved(self, text: str) -> None:
+        """Update Persisted state only. Does NOT touch Runtime applied baseline."""
+        self.saved_text = text
+        self.saved_sha256 = text_sha256(text)
+        self.saved_rules = _parse_rules_text(text)
+
+    def adopt_observed_baseline(self, text: str) -> None:
+        """In-memory baseline adoption when live runtime has 0 drift at startup and no state file exists."""
+        if self.applied_sha256 is None:
+            self.applied_text = text
+            self.applied_sha256 = text_sha256(text)
+            self.applied_rules = _parse_rules_text(text)
+
+    def mark_applied(self, text: str) -> tuple[bool, str]:
+        """Update Runtime applied baseline after successful reconciliation & verification."""
+        self.applied_text = text
+        self.applied_sha256 = text_sha256(text)
+        self.applied_rules = _parse_rules_text(text)
+        self.last_apply_failed = False
+        self.last_apply_error = ""
+        return save_applied_state(self.state_file, self.path, text)
 
     def _commit_text(self, new_text: str) -> bool:
         if new_text == self.text:
@@ -673,6 +966,8 @@ class PolicyDocument:
 
             dev.matched_rule = matched
             dev.allowed = matched.allow if matched else False
+            dev.persisted_allowed = _eval_rules_for_device(self.saved_rules, dev)
+            dev.applied_allowed = _eval_rules_for_device(self.applied_rules, dev) if self.applied_rules is not None else None
             dev.base_rule = base_matched
             dev.base_allowed = base_matched.allow if base_matched else False
 
@@ -917,11 +1212,194 @@ class PolicyDocument:
             difflib.unified_diff(
                 self.saved_text.splitlines(),
                 self.text.splitlines(),
-                fromfile=f"{self.path} (on disk)",
-                tofile=f"{self.path} (pending)",
+                fromfile=f"{self.path} (persisted)",
+                tofile=f"{self.path} (desired)",
                 lineterm="",
             )
         )
+
+    def applied_diff(self) -> list[str]:
+        if self.applied_text is None or self.applied_text == self.saved_text:
+            return []
+        return list(
+            difflib.unified_diff(
+                self.applied_text.splitlines(),
+                self.saved_text.splitlines(),
+                fromfile=f"{self.path} (applied)",
+                tofile=f"{self.path} (saved / pending apply)",
+                lineterm="",
+            )
+        )
+
+
+# ---------------------------------------------------------------------------
+# Runtime Reconciliation & Sync Status
+# ---------------------------------------------------------------------------
+
+@dataclasses.dataclass
+class ReconciliationPlan:
+    missing_nodes: list[Device] = dataclasses.field(default_factory=list)
+    udev_unsynced: list[Device] = dataclasses.field(default_factory=list)
+    blocked_present: list[Device] = dataclasses.field(default_factory=list)
+    blocked_udev_stale: list[Device] = dataclasses.field(default_factory=list)
+    protected_exceptions: list[Device] = dataclasses.field(default_factory=list)
+    precreated_exceptions: list[Device] = dataclasses.field(default_factory=list)
+    foreign_exceptions: list[Device] = dataclasses.field(default_factory=list)
+
+    @property
+    def to_replay(self) -> list[Device]:
+        return self.missing_nodes + self.udev_unsynced
+
+    @property
+    def to_unlink(self) -> list[Device]:
+        return list(self.blocked_present)
+
+    @property
+    def to_block_sync(self) -> list[Device]:
+        return self.blocked_present + self.blocked_udev_stale
+
+    @property
+    def drift_count(self) -> int:
+        return (
+            len(self.missing_nodes)
+            + len(self.udev_unsynced)
+            + len(self.blocked_present)
+            + len(self.blocked_udev_stale)
+        )
+
+    @property
+    def is_empty(self) -> bool:
+        return self.drift_count == 0
+
+
+@dataclasses.dataclass
+class SyncStatus:
+    config_state: str  # "modified" | "saved"
+    runtime_state: str  # "applied" | "pending_apply" | "drift"
+    drift_count: int
+    desired_drift_count: int
+    badge: str
+    color: int
+
+
+def classify_device_runtime(
+    dev: Device,
+    target_allowed: bool,
+    applied_allowed: bool | None,
+    udev_available: bool,
+) -> str:
+    """Classify live /dev + udev state vs target policy while preserving pre-created & protected exceptions."""
+    if dev.dev_exists and not dev.dev_matches:
+        return "foreign"
+
+    if target_allowed:
+        if not dev.dev_exists:
+            return "missing_node"
+        if udev_available and (dev.udev_blocked or not dev.udev_allowed):
+            return "udev_unsynced"
+        return "synced"
+
+    # Target policy is DENY
+    is_protected = dev.devname in PROTECTED_CORE_NODES or dev.dev_is_mountpoint
+    if dev.dev_exists:
+        if is_protected:
+            if udev_available and dev.udev_allowed:
+                return "blocked_udev_stale"
+            return "protected"
+        # Managed node: previously allowed by mdevd/udevd or in last-applied baseline
+        if dev.udev_allowed or applied_allowed is True:
+            return "blocked_present"
+        # Unmanaged pre-created node (e.g. Droidspaces mali0, ashmem, dma_heap/*, snd/*C0*)
+        return "precreated"
+
+    if udev_available and dev.udev_allowed:
+        return "blocked_udev_stale"
+    return "synced"
+
+
+def build_reconciliation_plan(
+    doc: PolicyDocument,
+    devices: list[Device],
+    *,
+    use_persisted: bool = False,
+    udev_available: bool = True,
+    update_device_states: bool = True,
+) -> ReconciliationPlan:
+    """Compare target policy (Desired or Persisted) against live /dev + udev runtime state."""
+    plan = ReconciliationPlan()
+    rules = doc.saved_rules if use_persisted else doc.rules
+    for d in devices:
+        target_allow = _eval_rules_for_device(rules, d)
+        applied_allow = _eval_rules_for_device(doc.applied_rules, d) if doc.applied_rules is not None else d.applied_allowed
+        state = classify_device_runtime(d, target_allow, applied_allow, udev_available)
+        if update_device_states:
+            d.runtime_state = state
+        if state == "missing_node":
+            plan.missing_nodes.append(d)
+        elif state == "udev_unsynced":
+            plan.udev_unsynced.append(d)
+        elif state == "blocked_present":
+            plan.blocked_present.append(d)
+        elif state == "blocked_udev_stale":
+            plan.blocked_udev_stale.append(d)
+        elif state == "protected":
+            plan.protected_exceptions.append(d)
+        elif state == "precreated":
+            plan.precreated_exceptions.append(d)
+        elif state == "foreign":
+            plan.foreign_exceptions.append(d)
+    return plan
+
+
+def compute_sync_status(
+    doc: PolicyDocument,
+    persisted_plan: ReconciliationPlan,
+    desired_plan: ReconciliationPlan,
+) -> SyncStatus:
+    """Distinguish modified, saved, pending apply, applied, and drift."""
+    config_state = "modified" if doc.dirty else "saved"
+    pending_cfg = doc.persisted_differs_from_applied or doc.last_apply_failed
+    p_drift = persisted_plan.drift_count
+    d_drift = desired_plan.drift_count
+
+    if pending_cfg:
+        runtime_state = "pending_apply"
+    elif p_drift > 0:
+        runtime_state = "drift"
+    else:
+        runtime_state = "applied"
+
+    if config_state == "modified":
+        if runtime_state == "pending_apply":
+            suffix = f" ({p_drift})" if p_drift > 0 else ""
+            badge = f"[modified · pending apply{suffix}]"
+            color = Theme.DENY if doc.last_apply_failed else Theme.WARN
+        elif runtime_state == "drift":
+            badge = f"[modified · drift ({p_drift})]"
+            color = Theme.WARN
+        else:
+            badge = "[modified]"
+            color = Theme.WARN
+    else:
+        if runtime_state == "pending_apply":
+            suffix = f" ({p_drift})" if p_drift > 0 else ""
+            badge = f"[saved · pending apply{suffix}]"
+            color = Theme.DENY if doc.last_apply_failed else Theme.WARN
+        elif runtime_state == "drift":
+            badge = f"[saved · drift ({p_drift})]"
+            color = Theme.DENY
+        else:
+            badge = "[saved · applied]"
+            color = Theme.ALLOW
+
+    return SyncStatus(
+        config_state=config_state,
+        runtime_state=runtime_state,
+        drift_count=p_drift,
+        desired_drift_count=d_drift,
+        badge=badge,
+        color=color,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1006,7 +1484,7 @@ def save_policy(
             pass
         return False, f"write failed: {e}"
 
-    doc.saved_text = doc.text
+    doc.mark_saved(doc.text)
     return True, f"Saved {doc.path}{backup_note}"
 
 
@@ -1017,9 +1495,10 @@ def _is_mountpoint(path: Path) -> bool:
         return False
 
 
-def _unlink_blocked_nodes(devices: list[Device], slashdev: Path = DEFAULT_DEV) -> tuple[int, list[str]]:
+def _unlink_blocked_nodes(devices: list[Device], slashdev: Path = DEFAULT_DEV) -> tuple[int, list[str], list[str]]:
     removed = 0
     skipped: list[str] = []
+    errors: list[str] = []
     for dev in devices:
         if dev.devname in PROTECTED_CORE_NODES:
             skipped.append(f"{dev.devname} (protected)")
@@ -1030,7 +1509,7 @@ def _unlink_blocked_nodes(devices: list[Device], slashdev: Path = DEFAULT_DEV) -
         except FileNotFoundError:
             continue
         except OSError as e:
-            skipped.append(f"{dev.devname} ({e})")
+            errors.append(f"{dev.devname} ({e})")
             continue
         ifmt = stat.S_IFBLK if dev.kind == "block" else stat.S_IFCHR
         if stat.S_IFMT(st.st_mode) != ifmt or st.st_rdev != os.makedev(dev.major, dev.minor):
@@ -1051,16 +1530,72 @@ def _unlink_blocked_nodes(devices: list[Device], slashdev: Path = DEFAULT_DEV) -
                     break
                 parent = parent.parent
         except OSError as e:
-            skipped.append(f"{dev.devname} ({e})")
-    return removed, skipped
+            errors.append(f"{dev.devname} ({e})")
+    return removed, skipped, errors
 
 
-def _trigger_devices_uevent(devices: list[Device], wait_ack: bool = True, timeout: float = 20.0) -> tuple[int, int]:
-    """Trigger `change <uuid>` for specific sysfs devices in a child with private mount ns."""
+def _reload_services(full_replay: bool = False) -> tuple[bool, list[str], str]:
+    notes: list[str] = []
+    if shutil.which("systemctl"):
+        cp = subprocess.run(["systemctl", "is-active", "--quiet", "mdevd.service"])
+        if cp.returncode == 0:
+            if full_replay:
+                r = subprocess.run(["systemctl", "restart", "mdevd.service"], capture_output=True, text=True)
+                if r.returncode != 0:
+                    return False, notes, f"systemctl restart mdevd.service failed: {(r.stderr or r.stdout).strip()}"
+                notes.append("mdevd restarted")
+            else:
+                r = subprocess.run(["systemctl", "reload", "mdevd.service"], capture_output=True, text=True)
+                if r.returncode != 0:
+                    r = subprocess.run(["systemctl", "kill", "-s", "HUP", "mdevd.service"], capture_output=True, text=True)
+                if r.returncode != 0:
+                    return False, notes, f"mdevd reload failed: {(r.stderr or r.stdout).strip()}"
+                notes.append("mdevd reloaded")
+        else:
+            notes.append("mdevd inactive")
+
+    if shutil.which("udevadm"):
+        udevd_active = True
+        if shutil.which("systemctl"):
+            udevd_active = subprocess.run(["systemctl", "is-active", "--quiet", "systemd-udevd.service"]).returncode == 0
+        if udevd_active:
+            r = subprocess.run(["udevadm", "control", "--reload"], capture_output=True, text=True)
+            if r.returncode != 0:
+                return False, notes, f"udevadm reload failed: {(r.stderr or r.stdout).strip()}"
+    return True, notes, ""
+
+
+def _run_full_trigger(trigger_bin: Path) -> tuple[bool, str]:
+    if not trigger_bin.exists():
+        return False, f"trigger script not found: {trigger_bin}"
+    tr = subprocess.run([str(trigger_bin)], capture_output=True, text=True)
+    if tr.returncode != 0:
+        return False, f"trigger failed: {(tr.stderr or tr.stdout).strip()}"
+    out_line = (tr.stdout.strip().splitlines() or ["replay ok"])[-1]
+    return True, out_line
+
+
+def _trigger_devices_uevent(
+    devices: list[Device],
+    wait_ack: bool = True,
+    timeout: float = 20.0,
+    ack_mode: str = "allow",
+    slashsys: Path = DEFAULT_SYS,
+    udev_data_dir: Path = DEFAULT_UDEV_DATA,
+    actions: dict[tuple[str, str], str] | None = None,
+) -> tuple[bool, int, int, str]:
+    """Trigger targeted `<action> <uuid>` uevents for specific sysfs devices in a private mount ns."""
     if not devices:
-        return 0, 0
+        return True, 0, 0, ""
     payload = [
-        {"uevent": str(d.syspath / "uevent"), "record": f"/run/udev/data/{d.dev_id}", "entry": f"/sys/dev/{d.kind}/{d.majmin}", "wait": wait_ack}
+        {
+            "name": d.devname,
+            "action": (actions.get(d.key) if actions else None) or ("add" if (ack_mode == "allow" and not d.dev_exists) else "change"),
+            "uevent": str(d.syspath / "uevent"),
+            "record": str(udev_data_dir / d.dev_id),
+            "entry": str(slashsys / "dev" / d.kind / d.majmin),
+            "wait": wait_ack,
+        }
         for d in devices
     ]
     helper = r"""
@@ -1070,6 +1605,7 @@ from pathlib import Path
 items = json.loads(sys.stdin.read())
 wait_ack = sys.argv[1] == "1"
 timeout = float(sys.argv[2])
+ack_mode = sys.argv[3]
 
 def write_uevent(file_path, message):
     readonly = os.statvfs(file_path).f_flag & os.ST_RDONLY
@@ -1093,51 +1629,124 @@ except Exception:
 
 pending = {}
 sent = 0
+vanished = 0
+write_failed = []
 for item in items:
     uf = Path(item['uevent'])
+    entry = Path(item['entry'])
     ev = str(uuid.uuid4())
-    msg = f'change {ev}\n'.encode('ascii')
+    action = item.get('action', 'change')
+    msg = f'{action} {ev}\n'.encode('ascii')
     try:
         write_uevent(uf, msg)
         sent += 1
+    except FileNotFoundError:
+        if not entry.exists():
+            vanished += 1
+            continue
+        write_failed.append(item['name'])
+        continue
     except OSError:
+        if not entry.exists():
+            vanished += 1
+            continue
+        write_failed.append(item['name'])
         continue
     if wait_ack:
-        pending[Path(item['record'])] = (ev, Path(item['entry']))
+        pending[Path(item['record'])] = (ev, entry, item['name'])
 
 acked = 0
 deadline = time.monotonic() + timeout
 while pending:
-    for rec, (ev, entry) in list(pending.items()):
+    for rec, (ev, entry, name) in list(pending.items()):
+        exists = rec.exists()
         try:
-            lines = rec.read_text().splitlines()
+            lines = rec.read_text().splitlines() if exists else []
         except OSError:
             lines = []
-        if f'E:MDEVD_POLICY_UUID={ev}' in lines or f'E:SYNTH_UUID={ev}' in lines:
-            acked += 1
-            del pending[rec]
-        elif not entry.exists():
-            del pending[rec]
+        if ack_mode == 'block':
+            if (not exists) or ('E:MDEVD_ALLOWED=1' not in lines and ('E:MDEVD_BLOCKED=1' in lines or f'E:SYNTH_UUID={ev}' in lines)):
+                acked += 1
+                del pending[rec]
+            elif not entry.exists():
+                vanished += 1
+                del pending[rec]
+        else:
+            if f'E:MDEVD_POLICY_UUID={ev}' in lines or f'E:SYNTH_UUID={ev}' in lines:
+                acked += 1
+                del pending[rec]
+            elif not entry.exists():
+                vanished += 1
+                del pending[rec]
     if pending and time.monotonic() >= deadline:
         break
     if pending:
         time.sleep(0.05)
 
-print(json.dumps({"sent": sent, "acked": acked}))
+timed_out = [name for (_, _, name) in pending.values()]
+print(json.dumps({"sent": sent, "acked": acked, "vanished": vanished, "write_failed": write_failed, "timed_out": timed_out}))
 """
     cp = subprocess.run(
-        [sys.executable, "-c", helper, "1" if wait_ack else "0", str(timeout)],
+        [sys.executable, "-c", helper, "1" if wait_ack else "0", str(timeout), ack_mode],
         input=json.dumps(payload),
         capture_output=True,
         text=True,
     )
     if cp.returncode != 0:
-        return 0, 0
+        err = (cp.stderr or cp.stdout or f"uevent trigger exited {cp.returncode}").strip()
+        return False, 0, 0, err
     try:
         data = json.loads(cp.stdout.strip().splitlines()[-1])
-        return int(data.get("sent", 0)), int(data.get("acked", 0))
-    except Exception:
-        return 0, 0
+        sent = int(data.get("sent", 0))
+        acked = int(data.get("acked", 0))
+        write_failed = data.get("write_failed", [])
+        timed_out = data.get("timed_out", [])
+        if write_failed:
+            return False, sent, acked, f"uevent write failed for: {', '.join(write_failed[:5])}"
+        if wait_ack and timed_out:
+            return False, sent, acked, f"udev acknowledgement timed out for: {', '.join(timed_out[:5])}"
+        return True, sent, acked, ""
+    except Exception as e:
+        return False, 0, 0, f"invalid trigger helper response: {e}"
+
+
+def _verify_reconciled_nodes(
+    replayed: list[Device],
+    unlinked: list[Device],
+    *,
+    cleanup_blocked: bool,
+    slashsys: Path,
+    slashdev: Path,
+) -> list[str]:
+    """Verify post-apply /dev node state for targeted devices that still exist in sysfs."""
+    failures: list[str] = []
+    for d in replayed:
+        if not (slashsys / "dev" / d.kind / d.majmin).exists():
+            continue
+        node = slashdev / d.devname
+        ifmt = stat.S_IFBLK if d.kind == "block" else stat.S_IFCHR
+        try:
+            st = node.lstat()
+        except OSError:
+            failures.append(f"{d.devname} (missing)")
+            continue
+        if stat.S_IFMT(st.st_mode) != ifmt or st.st_rdev != os.makedev(d.major, d.minor):
+            failures.append(f"{d.devname} (rdev mismatch)")
+    if cleanup_blocked:
+        for d in unlinked:
+            if d.devname in PROTECTED_CORE_NODES:
+                continue
+            node = slashdev / d.devname
+            try:
+                st = node.lstat()
+            except FileNotFoundError:
+                continue
+            except OSError:
+                continue
+            ifmt = stat.S_IFBLK if d.kind == "block" else stat.S_IFCHR
+            if stat.S_IFMT(st.st_mode) == ifmt and st.st_rdev == os.makedev(d.major, d.minor) and not _is_mountpoint(node):
+                failures.append(f"{d.devname} (still present)")
+    return failures
 
 
 def apply_policy(
@@ -1145,77 +1754,139 @@ def apply_policy(
     devices: list[Device],
     full_replay: bool = False,
     cleanup_blocked: bool = True,
+    slashsys: Path = DEFAULT_SYS,
     slashdev: Path = DEFAULT_DEV,
+    udev_data_dir: Path = DEFAULT_UDEV_DATA,
     trigger_bin: Path = DEFAULT_TRIGGER,
+    backup_dir: Path = DEFAULT_BACKUP_DIR,
+    mdevd_bin: Path = DEFAULT_MDEVD,
+    allow_awk: Path = DEFAULT_ALLOW_AWK,
+    reload_fn: Callable[[bool], tuple[bool, list[str], str]] | None = None,
+    trigger_devices_fn: Callable[..., tuple[bool, int, int, str]] | None = None,
+    full_trigger_fn: Callable[[Path], tuple[bool, str]] | None = None,
 ) -> tuple[bool, str]:
-    # Snapshot previous on-disk decisions
-    old_doc = PolicyDocument(doc.saved_text, doc.path)
-    old_states: dict[tuple[str, str], bool] = {}
-    for d in devices:
-        old_allow = False
-        for r in old_doc.rules:
-            if r.matches(d):
-                old_allow = r.allow
-                break
-        old_states[d.key] = old_allow
+    """Reconcile Desired -> Persisted -> Live Runtime (/dev + udev) without updating applied baseline on failure."""
+    def _fail(reason: str) -> tuple[bool, str]:
+        doc.last_apply_failed = True
+        doc.last_apply_error = reason
+        return False, reason
 
-    ok, msg = save_policy(doc)
-    if not ok:
-        return False, msg
+    # 1. Persist desired config if dirty, otherwise validate persisted config.
+    if doc.dirty:
+        ok, msg = save_policy(doc, backup_dir=backup_dir, mdevd_bin=mdevd_bin, allow_awk=allow_awk)
+        if not ok:
+            return _fail(msg)
+    else:
+        ok, err = validate_config_text(doc.text, mdevd_bin=mdevd_bin, allow_awk=allow_awk)
+        if not ok:
+            return _fail(err)
 
+    # 2. Refresh live /dev and udev runtime observations, then compute reconciliation plan.
+    udev_available = refresh_devices_runtime(devices, slashdev=slashdev, udev_data_dir=udev_data_dir)
     doc.evaluate(devices)
-    newly_allowed = [d for d in devices if d.allowed and not old_states.get(d.key, False)]
-    newly_blocked = [d for d in devices if not d.allowed and old_states.get(d.key, True)]
+    plan = build_reconciliation_plan(doc, devices, use_persisted=False, udev_available=udev_available)
+
+    config_pending = (
+        doc.applied_sha256 is None
+        or doc.saved_sha256 != doc.applied_sha256
+        or doc.last_apply_failed
+    )
+
+    if not full_replay and not config_pending and plan.is_empty:
+        return True, "Applied: already in sync (0 changes)"
 
     notes: list[str] = []
+    do_reload = reload_fn or _reload_services
+    do_trigger = trigger_devices_fn or _trigger_devices_uevent
+    do_full = full_trigger_fn or _run_full_trigger
 
-    # Reload mdevd + systemd-udevd
-    if shutil.which("systemctl"):
-        cp = subprocess.run(["systemctl", "is-active", "--quiet", "mdevd.service"])
-        if cp.returncode == 0:
-            if full_replay:
-                r = subprocess.run(["systemctl", "restart", "mdevd.service"], capture_output=True, text=True)
-                if r.returncode != 0:
-                    return False, f"systemctl restart mdevd.service failed: {r.stderr.strip()}"
-                notes.append("mdevd restarted")
-            else:
-                r = subprocess.run(["systemctl", "reload", "mdevd.service"], capture_output=True, text=True)
-                if r.returncode != 0:
-                    r = subprocess.run(["systemctl", "kill", "-s", "HUP", "mdevd.service"], capture_output=True, text=True)
-                if r.returncode != 0:
-                    return False, f"mdevd reload failed: {r.stderr.strip()}"
-                notes.append("mdevd reloaded")
-        else:
-            notes.append("mdevd inactive")
+    # 3. Reload mdevd and systemd-udevd before replaying so both use the persisted config.
+    ok_reload, reload_notes, reload_err = do_reload(full_replay)
+    notes.extend(reload_notes)
+    if not ok_reload:
+        return _fail(reload_err)
 
-    if shutil.which("udevadm"):
-        subprocess.run(["udevadm", "control", "--reload"], capture_output=True, text=True)
-
-    # Clean up newly blocked device nodes + clear stale symlinks via udev change event
-    if cleanup_blocked and newly_blocked:
-        removed, skipped = _unlink_blocked_nodes(newly_blocked, slashdev=slashdev)
+    # 4. Unlink managed blocked nodes (preserving protected, mountpoint, rdev-mismatch, and pre-created nodes).
+    unlinked_targets: list[Device] = []
+    if cleanup_blocked and plan.to_unlink:
+        removed, skipped, unlink_errors = _unlink_blocked_nodes(plan.to_unlink, slashdev=slashdev)
+        unlinked_targets = plan.to_unlink
         if removed:
             notes.append(f"unlinked {removed} blocked node(s)")
         if skipped:
-            notes.append(f"kept {len(skipped)}")
-        # Emit change on newly blocked devices so udev strips old symlinks (SYMLINK:="")
-        if len(newly_blocked) <= 80:
-            _trigger_devices_uevent(newly_blocked, wait_ack=False, timeout=5.0)
+            notes.append(f"kept {len(skipped)} exception(s)")
+        if unlink_errors:
+            return _fail(f"failed to unlink blocked node(s): {', '.join(unlink_errors[:5])}")
 
-    # Replay newly allowed devices (or full trigger)
-    if full_replay or len(newly_allowed) > 80:
-        if trigger_bin.exists():
-            tr = subprocess.run([str(trigger_bin)], capture_output=True, text=True)
-            if tr.returncode != 0:
-                return False, f"trigger failed: {(tr.stderr or tr.stdout).strip()}"
-            out_line = (tr.stdout.strip().splitlines() or ["replay ok"])[-1]
-            notes.append(out_line)
-    elif newly_allowed:
-        sent, acked = _trigger_devices_uevent(newly_allowed, wait_ack=True, timeout=20.0)
-        notes.append(f"replayed {acked}/{sent} newly allowed")
-    elif not newly_blocked:
-        notes.append("no device state changes")
+    # 5. Reconcile udev / /dev via targeted replay (only fall back to full trigger when requested or above limit).
+    need_full_trigger = (
+        full_replay
+        or len(plan.to_replay) > TARGETED_REPLAY_LIMIT
+        or (udev_available and len(plan.to_block_sync) > TARGETED_REPLAY_LIMIT)
+    )
 
+    if need_full_trigger:
+        ok_full, full_msg = do_full(trigger_bin)
+        if not ok_full:
+            return _fail(full_msg)
+        notes.append(full_msg)
+    else:
+        if udev_available and plan.to_block_sync:
+            ok_blk, sent_blk, ack_blk, err_blk = do_trigger(
+                plan.to_block_sync,
+                wait_ack=True,
+                timeout=10.0,
+                ack_mode="block",
+                slashsys=slashsys,
+                udev_data_dir=udev_data_dir,
+            )
+            if not ok_blk:
+                return _fail(f"blocked udev sync failed: {err_blk}")
+            notes.append(f"synced {ack_blk}/{sent_blk} blocked")
+
+        if plan.to_replay:
+            actions = {d.key: "add" for d in plan.missing_nodes}
+            for d in plan.udev_unsynced:
+                actions.setdefault(d.key, "change")
+            ok_rep, sent_rep, ack_rep, err_rep = do_trigger(
+                plan.to_replay,
+                wait_ack=udev_available,
+                timeout=20.0,
+                ack_mode="allow",
+                slashsys=slashsys,
+                udev_data_dir=udev_data_dir,
+                actions=actions,
+            )
+            if not ok_rep:
+                return _fail(f"targeted replay failed ({ack_rep}/{sent_rep}): {err_rep}")
+            parts_desc = []
+            if plan.missing_nodes:
+                parts_desc.append(f"{len(plan.missing_nodes)} missing")
+            if plan.udev_unsynced:
+                parts_desc.append(f"{len(plan.udev_unsynced)} udev")
+            detail_s = f" ({', '.join(parts_desc)})" if parts_desc else ""
+            notes.append(f"replayed {ack_rep}/{sent_rep}{detail_s}")
+
+    # 6. Verify live /dev state converged for targeted nodes before advancing applied baseline.
+    verify_failures = _verify_reconciled_nodes(
+        plan.to_replay,
+        unlinked_targets,
+        cleanup_blocked=cleanup_blocked,
+        slashsys=slashsys,
+        slashdev=slashdev,
+    )
+    if verify_failures:
+        return _fail("post-apply verification failed: " + ", ".join(verify_failures[:5]))
+
+    # 7. Refresh device runtime observations and advance Runtime applied baseline.
+    udev_after = refresh_devices_runtime(devices, slashdev=slashdev, udev_data_dir=udev_data_dir)
+    state_ok, state_err = doc.mark_applied(doc.text)
+    doc.evaluate(devices)
+    build_reconciliation_plan(doc, devices, use_persisted=False, udev_available=udev_after)
+    if not state_ok and state_err:
+        notes.append(state_err)
+    if not notes:
+        notes.append("config synced")
     return True, "Applied: " + ", ".join(notes)
 
 
@@ -1357,14 +2028,25 @@ def draw_box(win: curses.window, y: int, x: int, h: int, w: int, title: str, act
 class LazyMdevdTUI:
     TABS = ("All", "Allow", "Deny", "Overrides", "Rules")
 
-    def __init__(self, doc: PolicyDocument, slashsys: Path = DEFAULT_SYS, slashdev: Path = DEFAULT_DEV):
+    def __init__(
+        self,
+        doc: PolicyDocument,
+        slashsys: Path = DEFAULT_SYS,
+        slashdev: Path = DEFAULT_DEV,
+        udev_data_dir: Path = DEFAULT_UDEV_DATA,
+    ):
         self.doc = doc
         self.slashsys = slashsys
         self.slashdev = slashdev
+        self.udev_data_dir = udev_data_dir
+        self.udev_available = udev_data_dir.is_dir()
         self.devices: list[Device] = []
         self.subsystems: list[tuple[str, int, int]] = []  # (name, allowed, total)
         self.filtered: list[Device] = []
         self.rule_counts: dict[int, int] = {}
+        self.persisted_plan = ReconciliationPlan()
+        self.desired_plan = ReconciliationPlan()
+        self.sync_status = SyncStatus("saved", "applied", 0, 0, "[saved · applied]", Theme.ALLOW)
 
         # UI state
         self.tab = 0  # 0..4
@@ -1408,21 +2090,38 @@ class LazyMdevdTUI:
         self.message = "Ready · Press <Space> for leader menu or ? for help"
         self.message_attr = Theme.MUTED
         self.running = True
-        self._udev_cache: dict[str, tuple[list[str], dict[str, str]]] = {}
 
-        self.rescan()
+        self.rescan(adopt_initial_baseline=True)
 
     def set_msg(self, msg: str, color: int = Theme.ACCENT) -> None:
         self.message = msg
         self.message_attr = color
 
-    def rescan(self) -> None:
-        self._udev_cache.clear()
-        self.devices = enumerate_devices(self.slashsys, self.slashdev)
+    def rescan(self, *, adopt_initial_baseline: bool = False) -> None:
+        self.udev_available = self.udev_data_dir.is_dir()
+        self.devices = enumerate_devices(self.slashsys, self.slashdev, self.udev_data_dir)
         self.recompute()
+        if adopt_initial_baseline and self.doc.applied_sha256 is None and self.persisted_plan.is_empty:
+            self.doc.adopt_observed_baseline(self.doc.saved_text)
+            self.recompute()
 
     def recompute(self) -> None:
         self.doc.evaluate(self.devices)
+        self.persisted_plan = build_reconciliation_plan(
+            self.doc,
+            self.devices,
+            use_persisted=True,
+            udev_available=self.udev_available,
+            update_device_states=False,
+        )
+        self.desired_plan = build_reconciliation_plan(
+            self.doc,
+            self.devices,
+            use_persisted=False,
+            udev_available=self.udev_available,
+            update_device_states=True,
+        )
+        self.sync_status = compute_sync_status(self.doc, self.persisted_plan, self.desired_plan)
 
         # Count devices matched per rule line_no
         rcounts: dict[int, int] = {}
@@ -1532,13 +2231,13 @@ class LazyMdevdTUI:
 
     def _open_diff(self) -> None:
         diff = self.doc.unified_diff()
+        pending_diff = self.doc.applied_diff() if not diff else []
         lines: list[tuple[str, int]] = []
-        if not diff:
-            lines.append(("No unsaved changes to /etc/mdev.conf.", Theme.MUTED))
-            lines.append(("", Theme.NORMAL))
-            lines.append(("Press Esc/q to close, or 'a' to reload & apply current file.", Theme.ACCENT))
+        active_diff = diff or pending_diff
+        if not active_diff:
+            lines.append((f"No config diff for {self.doc.path}.", Theme.MUTED))
         else:
-            for l in diff:
+            for l in active_diff:
                 if l.startswith("+++") or l.startswith("---"):
                     lines.append((l, Theme.ACCENT))
                 elif l.startswith("@@"):
@@ -1549,6 +2248,21 @@ class LazyMdevdTUI:
                     lines.append((l, Theme.DIFF_DEL))
                 else:
                     lines.append((l, Theme.NORMAL))
+        plan = self.desired_plan
+        if not plan.is_empty:
+            lines.append(("", Theme.NORMAL))
+            lines.append((f"Runtime reconciliation pending ({plan.drift_count} device(s)):", Theme.WARN))
+            for d in plan.missing_nodes[:25]:
+                lines.append((f"  + replay (missing /dev): {d.devnode} [{d.subsystem}]", Theme.DIFF_ADD))
+            for d in plan.udev_unsynced[:25]:
+                lines.append((f"  ~ replay (udev unsynced): {d.devnode} [{d.subsystem}]", Theme.WARN))
+            for d in plan.blocked_present[:25]:
+                lines.append((f"  - unlink + block sync:   {d.devnode} [{d.subsystem}]", Theme.DIFF_DEL))
+            for d in plan.blocked_udev_stale[:25]:
+                lines.append((f"  ~ block udev sync:       {d.devnode} [{d.subsystem}]", Theme.WARN))
+        elif not active_diff:
+            lines.append(("", Theme.NORMAL))
+            lines.append(("Press Esc/q to close, or 'a' to reload & apply current file.", Theme.ACCENT))
         self.overlay_title = f"Diff Preview: {self.doc.path}  (w: save  a: save & apply  j/k: scroll  q/Esc: close)"
         self.overlay_lines = lines
         self.overlay_scroll = 0
@@ -1567,7 +2281,7 @@ class LazyMdevdTUI:
             ("  s                  Cycle sort (name / status / subsystem / maj:min)", Theme.NORMAL),
             ("", Theme.NORMAL),
             ("Search List (Telescope Picker: f / Ctrl-p / <Space><Space> / <Space>f)", Theme.ACCENT),
-            ("  Type to fuzzy-search; chips: @allow @deny @ovr @dev @absent @blk @chr sub:X", Theme.NORMAL),
+            ("  Type to fuzzy-search; chips: @allow @deny @ovr @dev @absent @drift @blk @chr sub:X", Theme.NORMAL),
             ("  Ctrl-n / Ctrl-p    Move selection down / up (or ↑ / ↓ / Ctrl-d / Ctrl-u)", Theme.NORMAL),
             ("  Tab                Cycle scope: Devices → Subsystems → Rules", Theme.NORMAL),
             ("  Enter              Jump to highlighted item in main view", Theme.NORMAL),
@@ -1606,15 +2320,25 @@ class LazyMdevdTUI:
 
     def _do_save(self) -> None:
         ok, msg = save_policy(self.doc)
+        self.recompute()
+        if ok and self.sync_status.runtime_state == "pending_apply":
+            msg += " — pending apply (<Space>a)"
         self.set_msg(msg, Theme.ALLOW if ok else Theme.DENY)
 
     def _do_apply(self, full_replay: bool = False) -> None:
-        self.set_msg("Validating, saving, reloading mdevd/udevd & replaying...", Theme.WARN)
+        self.set_msg("Validating, saving, reloading mdevd/udevd & reconciling...", Theme.WARN)
         # Force draw status before blocking subprocess
         if hasattr(self, "stdscr"):
             self.draw(self.stdscr)
             self.stdscr.refresh()
-        ok, msg = apply_policy(self.doc, self.devices, full_replay=full_replay, slashdev=self.slashdev)
+        ok, msg = apply_policy(
+            self.doc,
+            self.devices,
+            full_replay=full_replay,
+            slashsys=self.slashsys,
+            slashdev=self.slashdev,
+            udev_data_dir=self.udev_data_dir,
+        )
         self.rescan()
         self.set_msg(msg, Theme.ALLOW if ok else Theme.DENY)
 
@@ -1860,9 +2584,8 @@ class LazyMdevdTUI:
 
             # Node presence dot: ● exists in /dev, ○ absent
             node_ch = "●" if d.dev_exists else "○"
-            # Warn color if /dev state diverges from policy (needs apply or pre-mounted)
-            node_mismatch = (d.allowed and not d.dev_exists) or (not d.allowed and d.dev_exists)
-            n_color = Theme.WARN if node_mismatch else (Theme.ALLOW if d.dev_exists else Theme.MUTED)
+            # Highlight genuine runtime drift; keep pre-created/protected exceptions clean
+            n_color = Theme.WARN if d.has_drift else (Theme.ALLOW if (d.dev_exists and d.allowed) else Theme.MUTED)
 
             cx = x + 1
             safe_addnstr(win, ry, cx, f"{mark_ch} ", 2, row_attr if (is_cur or in_vis) else curses.color_pair(Theme.WARN if is_marked else Theme.MUTED))
@@ -1889,9 +2612,7 @@ class LazyMdevdTUI:
             safe_addnstr(win, y + 1, x + 2, "No device selected", inner_w - 2, curses.color_pair(Theme.MUTED))
             return
 
-        if d.dev_id not in self._udev_cache:
-            self._udev_cache[d.dev_id] = d.read_udev_info()
-        symlinks, uprops = self._udev_cache[d.dev_id]
+        symlinks, uprops = d.udev_symlinks, d.udev_props
 
         policy_txt = "ALLOW" if d.allowed else "DENY"
         if d.override_state != "inherit":
@@ -1901,12 +2622,14 @@ class LazyMdevdTUI:
 
         rule_txt = f"L{d.matched_rule.line_no} [{d.matched_rule.scope_label()}]: {d.matched_rule.raw}" if d.matched_rule else "none"
         node_txt = f"{d.dev_mode} {d.dev_owner}" + (" (rdev OK)" if d.dev_matches else " (mismatch!)") if d.dev_exists else "absent in /dev"
+        rt_color = Theme.WARN if d.has_drift else (Theme.MUTED if d.is_runtime_exception else Theme.ALLOW)
 
         rows: list[tuple[str, str, int]] = [
             ("Device", f"{d.devnode} ({d.kind} {d.majmin})", Theme.ACCENT),
             ("Policy", policy_txt, Theme.ALLOW if d.allowed else Theme.DENY),
+            ("Runtime", d.runtime_label(), rt_color),
             ("Subsys", d.subsystem, Theme.NORMAL),
-            ("Node", node_txt, Theme.ALLOW if (d.dev_exists and d.dev_matches) else Theme.WARN),
+            ("Node", node_txt, Theme.WARN if d.has_drift else (Theme.ALLOW if (d.dev_exists and d.dev_matches) else Theme.MUTED)),
             ("Rule", rule_txt, Theme.OVR_ALLOW if (d.matched_rule and d.matched_rule.is_override) else Theme.MUTED),
             ("Path", d.devpath, Theme.NORMAL),
             ("Ctrl", d.controller, Theme.MUTED),
@@ -2001,10 +2724,10 @@ class LazyMdevdTUI:
         safe_addnstr(win, y, x, pill, w, curses.color_pair(p_col) | curses.A_BOLD)
         x += len(pill) + 1
 
-        dirty_s = "[+MODIFIED] " if self.doc.dirty else "[saved] "
-        d_attr = curses.color_pair(Theme.WARN if self.doc.dirty else Theme.ALLOW) | curses.A_BOLD
-        safe_addnstr(win, y, x, dirty_s, w - x, d_attr)
-        x += len(dirty_s)
+        status_s = f"{self.sync_status.badge} "
+        d_attr = curses.color_pair(self.sync_status.color) | curses.A_BOLD
+        safe_addnstr(win, y, x, status_s, w - x, d_attr)
+        x += len(status_s)
 
         info_s = f"sort:{self.sort_mode} · {self.doc.path}"
         safe_addnstr(win, y, x, info_s, w - x, bg)
@@ -2183,7 +2906,7 @@ class LazyMdevdTUI:
             safe_addnstr(win, prompt_y, bx + 4, f"{q_disp}█", prompt_max, curses.color_pair(Theme.NORMAL) | curses.A_BOLD)
         else:
             safe_addnstr(win, prompt_y, bx + 4, "█", 1, curses.color_pair(Theme.WARN) | curses.A_BOLD)
-            hint_ph = "fuzzy search (chips: @allow @deny @ovr @dev sub:X)" if self.picker_scope == "devices" else f"fuzzy search {self.picker_scope}..."
+            hint_ph = "fuzzy search (chips: @allow @deny @ovr @drift @dev sub:X)" if self.picker_scope == "devices" else f"fuzzy search {self.picker_scope}..."
             safe_addnstr(win, prompt_y, bx + 6, hint_ph, max(0, prompt_max - 2), curses.color_pair(Theme.MUTED))
 
         if show_scope_pills:
@@ -2269,8 +2992,7 @@ class LazyMdevdTUI:
                 badge, b_col = "DENY  ", Theme.DENY
 
             node_ch = "●" if d.dev_exists else "○"
-            node_mismatch = (d.allowed and not d.dev_exists) or (not d.allowed and d.dev_exists)
-            n_col = Theme.WARN if node_mismatch else (Theme.ALLOW if d.dev_exists else Theme.MUTED)
+            n_col = Theme.WARN if d.has_drift else (Theme.ALLOW if (d.dev_exists and d.allowed) else Theme.MUTED)
 
             cx = x + 1
             safe_addnstr(win, ry, cx, f"{mark_ch} ", 2, row_attr if is_cur else curses.color_pair(Theme.WARN if is_marked else Theme.MUTED))
@@ -2314,9 +3036,7 @@ class LazyMdevdTUI:
         if self.picker_scope == "devices":
             assert isinstance(item, Device)
             d = item
-            if d.dev_id not in self._udev_cache:
-                self._udev_cache[d.dev_id] = d.read_udev_info()
-            symlinks, uprops = self._udev_cache[d.dev_id]
+            symlinks, uprops = d.udev_symlinks, d.udev_props
             pol = "ALLOW" if d.allowed else "DENY"
             if d.override_state != "inherit":
                 pol += f" (override; base={'ALLOW' if d.base_allowed else 'DENY'})"
@@ -2324,11 +3044,13 @@ class LazyMdevdTUI:
                 pol += " (base rule)"
             rule_s = f"L{d.matched_rule.line_no} [{d.matched_rule.scope_label()}]: {d.matched_rule.raw}" if d.matched_rule else "none"
             node_s = f"{d.dev_mode} {d.dev_owner}" if d.dev_exists else "absent in /dev"
+            rt_col = Theme.WARN if d.has_drift else (Theme.MUTED if d.is_runtime_exception else Theme.ALLOW)
             rows = [
                 ("Device", f"{d.devnode} ({d.kind} {d.majmin})", Theme.ACCENT),
                 ("Policy", pol, Theme.ALLOW if d.allowed else Theme.DENY),
+                ("Runtime", d.runtime_label(), rt_col),
                 ("Subsys", d.subsystem, Theme.NORMAL),
-                ("Node", node_s, Theme.ALLOW if (d.dev_exists and d.dev_matches) else Theme.WARN),
+                ("Node", node_s, Theme.WARN if d.has_drift else (Theme.ALLOW if (d.dev_exists and d.dev_matches) else Theme.MUTED)),
                 ("Rule", rule_s, Theme.OVR_ALLOW if (d.matched_rule and d.matched_rule.is_override) else Theme.MUTED),
                 ("Path", d.devpath, Theme.NORMAL),
                 ("Ctrl", d.controller, Theme.MUTED),
@@ -2898,7 +3620,7 @@ class LazyMdevdTUI:
                     self.set_msg(msg, Theme.DENY)
             elif ch == ord("a"):
                 self._do_apply(full_replay=False)
-                if not self.doc.dirty:
+                if not self.doc.dirty and not self.doc.last_apply_failed:
                     self.running = False
             else:
                 self.set_msg("Quit cancelled", Theme.MUTED)
@@ -2959,10 +3681,16 @@ class LazyMdevdTUI:
                 self.handle_key(ch)
 
 
-def run_tui(conf: Path, slashsys: Path, slashdev: Path) -> int:
+def run_tui(
+    conf: Path,
+    slashsys: Path,
+    slashdev: Path,
+    udev_data_dir: Path = DEFAULT_UDEV_DATA,
+    state_file: Path | None | object = _AUTO_STATE_FILE,
+) -> int:
     os.environ.setdefault("ESCDELAY", "25")
-    doc = PolicyDocument.load(conf)
-    app = LazyMdevdTUI(doc, slashsys=slashsys, slashdev=slashdev)
+    doc = PolicyDocument.load(conf, state_file=state_file)
+    app = LazyMdevdTUI(doc, slashsys=slashsys, slashdev=slashdev, udev_data_dir=udev_data_dir)
     curses.wrapper(app.run)
     return 0
 
@@ -2994,6 +3722,8 @@ def cli_main(argv: list[str] | None = None) -> int:
     parser.add_argument("-f", "--conf", type=Path, default=DEFAULT_CONF, help="Path to mdev.conf (default: /etc/mdev.conf)")
     parser.add_argument("-s", "--sys", dest="slashsys", type=Path, default=DEFAULT_SYS, help="Path to sysfs (default: /sys)")
     parser.add_argument("-d", "--dev", dest="slashdev", type=Path, default=DEFAULT_DEV, help="Path to /dev (default: /dev)")
+    parser.add_argument("--udev-data", dest="udev_data_dir", type=Path, default=DEFAULT_UDEV_DATA, help="Path to udev data dir (default: /run/udev/data)")
+    parser.add_argument("--state-file", dest="state_file", type=Path, default=None, help="Path to applied runtime state file")
 
     sub = parser.add_subparsers(dest="cmd")
     sub.add_parser("tui", help="Launch LazyVim-style interactive TUI (default)")
@@ -3034,15 +3764,19 @@ def cli_main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
 
+    state_arg: Path | None | object = args.state_file if args.state_file is not None else _AUTO_STATE_FILE
     if args.cmd in (None, "tui"):
         if not sys.stdin.isatty() or not sys.stdout.isatty():
             print("mdevd-ctl: TUI requires an interactive TTY (use --help for CLI subcommands)", file=sys.stderr)
             return 2
-        return run_tui(args.conf, args.slashsys, args.slashdev)
+        return run_tui(args.conf, args.slashsys, args.slashdev, args.udev_data_dir, state_arg)
 
-    doc = PolicyDocument.load(args.conf)
-    devices = enumerate_devices(args.slashsys, args.slashdev)
+    doc = PolicyDocument.load(args.conf, state_file=state_arg)
+    udev_available = args.udev_data_dir.is_dir()
+    devices = enumerate_devices(args.slashsys, args.slashdev, args.udev_data_dir)
     doc.evaluate(devices)
+    plan = build_reconciliation_plan(doc, devices, use_persisted=True, udev_available=udev_available)
+    sync_st = compute_sync_status(doc, plan, plan)
 
     if args.cmd == "status":
         allow_n = sum(1 for d in devices if d.allowed)
@@ -3058,11 +3792,27 @@ def cli_main(argv: list[str] | None = None) -> int:
             "conf": str(doc.path),
             "mode": doc.mode_name.lower(),
             "default_allow": doc.default_allow,
+            "config_state": sync_st.config_state,
+            "runtime_state": sync_st.runtime_state,
+            "status_badge": sync_st.badge,
+            "applied_matches_persisted": (None if doc.applied_sha256 is None else doc.saved_sha256 == doc.applied_sha256),
             "total_devices": len(devices),
             "allowed": allow_n,
             "blocked": deny_n,
             "overrides": ovr_n,
             "dev_nodes_present": nodes_n,
+            "drift": {
+                "total": plan.drift_count,
+                "missing_nodes": [d.devname for d in plan.missing_nodes],
+                "udev_unsynced": [d.devname for d in plan.udev_unsynced],
+                "blocked_present": [d.devname for d in plan.blocked_present],
+                "blocked_udev_stale": [d.devname for d in plan.blocked_udev_stale],
+            },
+            "exceptions": {
+                "protected": len(plan.protected_exceptions),
+                "precreated": len(plan.precreated_exceptions),
+                "foreign": len(plan.foreign_exceptions),
+            },
             "rules": len(doc.rules),
             "services": svc,
         }
@@ -3070,7 +3820,19 @@ def cli_main(argv: list[str] | None = None) -> int:
             print(json.dumps(data, indent=2))
         else:
             print(f"Config   : {data['conf']} ({doc.mode_name}, {len(doc.rules)} rules)")
+            print(f"State    : {sync_st.badge}")
             print(f"Devices  : {len(devices)} total ({allow_n} allowed, {deny_n} blocked, {ovr_n} overridden, {nodes_n} in /dev)")
+            if plan.drift_count:
+                bits = []
+                if plan.missing_nodes:
+                    bits.append(f"{len(plan.missing_nodes)} missing")
+                if plan.udev_unsynced:
+                    bits.append(f"{len(plan.udev_unsynced)} udev-unsynced")
+                if plan.blocked_present:
+                    bits.append(f"{len(plan.blocked_present)} blocked-present")
+                if plan.blocked_udev_stale:
+                    bits.append(f"{len(plan.blocked_udev_stale)} blocked-udev-stale")
+                print(f"Drift    : {plan.drift_count} ({', '.join(bits)})")
             if svc:
                 print("Services : " + ", ".join(f"{k}={v}" for k, v in svc.items()))
         return 0
@@ -3130,6 +3892,7 @@ def cli_main(argv: list[str] | None = None) -> int:
                 print(f"{d.devnode} [{d.subsystem} {d.kind} {d.majmin}] -> {'ALLOW' if d.allowed else 'DENY'} (override={d.override_state})")
                 print(f"  devpath : {d.devpath}")
                 print(f"  node    : {'present ' + d.dev_mode + ' ' + d.dev_owner if d.dev_exists else 'absent'}")
+                print(f"  runtime : {d.runtime_label()}")
                 print(f"  rule    : {rule_s}")
         return rc
 
@@ -3158,7 +3921,15 @@ def cli_main(argv: list[str] | None = None) -> int:
             print("No policy changes needed.")
             return 0
         if args.apply:
-            ok, msg = apply_policy(doc, devices, full_replay=False, cleanup_blocked=not args.no_cleanup, slashdev=args.slashdev)
+            ok, msg = apply_policy(
+                doc,
+                devices,
+                full_replay=False,
+                cleanup_blocked=not args.no_cleanup,
+                slashsys=args.slashsys,
+                slashdev=args.slashdev,
+                udev_data_dir=args.udev_data_dir,
+            )
         else:
             ok, msg = save_policy(doc)
         print(msg, file=sys.stdout if ok else sys.stderr)
@@ -3170,7 +3941,14 @@ def cli_main(argv: list[str] | None = None) -> int:
             return 0
         doc.set_default_mode(args.target == "blacklist")
         if args.apply:
-            ok, msg = apply_policy(doc, devices, full_replay=True, slashdev=args.slashdev)
+            ok, msg = apply_policy(
+                doc,
+                devices,
+                full_replay=True,
+                slashsys=args.slashsys,
+                slashdev=args.slashdev,
+                udev_data_dir=args.udev_data_dir,
+            )
         else:
             ok, msg = save_policy(doc)
         print(msg, file=sys.stdout if ok else sys.stderr)
@@ -3187,7 +3965,15 @@ def cli_main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "apply":
-        ok, msg = apply_policy(doc, devices, full_replay=args.full, cleanup_blocked=not args.no_cleanup, slashdev=args.slashdev)
+        ok, msg = apply_policy(
+            doc,
+            devices,
+            full_replay=args.full,
+            cleanup_blocked=not args.no_cleanup,
+            slashsys=args.slashsys,
+            slashdev=args.slashdev,
+            udev_data_dir=args.udev_data_dir,
+        )
         print(msg, file=sys.stdout if ok else sys.stderr)
         return 0 if ok else 1
 
